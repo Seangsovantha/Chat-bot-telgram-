@@ -34,16 +34,28 @@ from bot import (
     ALLOW_USAGE_TEXT,
     CODE_DM_TEXT,
     ECHO_USAGE_TEXT,
+    REVOKE_ADMIN_ACCOUNT_TEXT,
+    REVOKE_ADMIN_ONLY_TEXT,
+    REVOKE_DONE_TEXT,
+    REVOKE_NOT_FOUND_TEXT,
+    REVOKE_PRIVATE_ONLY_TEXT,
+    REVOKE_USAGE_TEXT,
+    USERS_ADMIN_ONLY_TEXT,
+    USERS_EMPTY_TEXT,
+    USERS_HEADER_TEXT,
     DeletionScheduler,
     ai_chat,
     allow_command,
     build_application,
     echo,
+    format_allowed_users,
     get_token,
     has_bot_mention,
     help_command,
+    list_users_command,
     ping,
     restore_scheduled_deletions,
+    revoke_command,
     show_id,
     split_message,
     start,
@@ -567,6 +579,40 @@ class AccessControlTests(unittest.TestCase):
             "invalid",
         )
 
+    def test_list_allowed_returns_sorted_users(self) -> None:
+        access = make_access()
+        for user_id, username in ((300, "bob_1"), (200, "alice_1")):
+            access._allowed[str(user_id)] = {
+                "username": username,
+                "allowed_at": 1234.0,
+            }
+        users = access.list_allowed()
+        self.assertEqual([(u.user_id, u.username) for u in users], [(200, "alice_1"), (300, "bob_1")])
+        self.assertEqual(users[0].allowed_at, 1234.0)
+
+    def test_revoke_username_removes_access_and_persists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "access.json"
+            access = make_access(path=path)
+            result = access.allow_username("alice_1", created_by=ADMIN_ID)
+            assert result.access_id is not None
+            access.redeem(result.access_id.code, user_id=200, username="alice_1")
+            bob = access.allow_username("bob_1", created_by=ADMIN_ID)
+            assert bob.access_id is not None
+            access.redeem(bob.access_id.code, user_id=300, username="bob_1")
+
+            removed = access.revoke_username(" @Alice_1 ")
+            self.assertIsNotNone(removed)
+            assert removed is not None
+            self.assertEqual((removed.user_id, removed.username), (200, "alice_1"))
+            self.assertFalse(access.is_allowed(200))
+            self.assertTrue(access.is_allowed(300))
+
+            reloaded = make_access(path=path)
+            self.assertFalse(reloaded.is_allowed(200))
+            self.assertTrue(reloaded.is_allowed(300))
+            self.assertIsNone(access.revoke_username("nobody_here"))
+
 
 class AccessHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_unauthorized_start_asks_for_access_id(self) -> None:
@@ -920,6 +966,120 @@ class AccessHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("/allow", user_message.html_replies[0])
 
 
+class UserManagementHandlerTests(unittest.IsolatedAsyncioTestCase):
+    def make_access_with_user(self) -> AccessControl:
+        access = make_access()
+        result = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert result.access_id is not None
+        access.redeem(result.access_id.code, user_id=200, username="alice_1")
+        return access
+
+    async def test_admin_can_list_users_with_access(self) -> None:
+        access = self.make_access_with_user()
+        message = FakeMessage()
+        await list_users_command(
+            make_update(message), make_context(access=access)
+        )
+        reply = message.text_replies[0]
+        self.assertTrue(reply.startswith(USERS_HEADER_TEXT.format(count=1)))
+        self.assertIn("@alice_1", reply)
+        self.assertIn("200", reply)
+
+    async def test_list_users_when_empty(self) -> None:
+        message = FakeMessage()
+        await list_users_command(make_update(message), make_context())
+        self.assertEqual(message.text_replies, [USERS_EMPTY_TEXT])
+
+    async def test_non_admin_cannot_list_users(self) -> None:
+        message = FakeMessage()
+        await list_users_command(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(),
+        )
+        self.assertEqual(message.text_replies, [USERS_ADMIN_ONLY_TEXT])
+
+    def test_format_allowed_users(self) -> None:
+        access = self.make_access_with_user()
+        rendered = format_allowed_users(access.list_allowed())
+        self.assertIn("Users with access: 1", rendered)
+        self.assertIn("1. @alice_1 (ID: 200)", rendered)
+
+    async def test_admin_can_revoke_user(self) -> None:
+        access = self.make_access_with_user()
+        message = FakeMessage()
+        await revoke_command(
+            make_update(message),
+            make_context(access=access, args=["@alice_1"]),
+        )
+        self.assertEqual(
+            message.text_replies,
+            [REVOKE_DONE_TEXT.format(username="alice_1")],
+        )
+        self.assertFalse(access.is_allowed(200))
+
+    async def test_revoke_unknown_user(self) -> None:
+        message = FakeMessage()
+        await revoke_command(
+            make_update(message), make_context(args=["@ghost_user"])
+        )
+        self.assertEqual(
+            message.text_replies,
+            [REVOKE_NOT_FOUND_TEXT.format(username="ghost_user")],
+        )
+
+    async def test_revoke_usage(self) -> None:
+        message = FakeMessage()
+        await revoke_command(make_update(message), make_context(args=[]))
+        self.assertEqual(message.text_replies, [REVOKE_USAGE_TEXT])
+
+    async def test_revoke_admin_account_is_blocked(self) -> None:
+        access = make_access(admin_username="asska_com")
+        message = FakeMessage()
+        await revoke_command(
+            make_update(message, username="asska_com"),
+            make_context(access=access, args=["@ASSKA_COM"]),
+        )
+        self.assertEqual(message.text_replies, [REVOKE_ADMIN_ACCOUNT_TEXT])
+
+    async def test_non_admin_cannot_revoke(self) -> None:
+        access = self.make_access_with_user()
+        message = FakeMessage()
+        await revoke_command(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(access=access, args=["@alice_1"]),
+        )
+        self.assertEqual(message.text_replies, [REVOKE_ADMIN_ONLY_TEXT])
+        self.assertTrue(access.is_allowed(200))
+
+    async def test_revoke_requires_private_chat(self) -> None:
+        access = self.make_access_with_user()
+        message = FakeMessage(chat_type="group")
+        await revoke_command(
+            make_update(message),
+            make_context(access=access, args=["@alice_1"]),
+        )
+        self.assertEqual(message.text_replies, [REVOKE_PRIVATE_ONLY_TEXT])
+        self.assertTrue(access.is_allowed(200))
+
+    async def test_revoked_user_is_blocked_again(self) -> None:
+        access = self.make_access_with_user()
+        context = make_context(
+            ai_client=FakeAI(), access=access, args=["@alice_1"]
+        )
+        await revoke_command(make_update(FakeMessage()), context)
+        blocked = FakeMessage(text="Hello AI")
+        await ai_chat(
+            make_update(blocked, user_id=200, username="alice_1"), context
+        )
+        self.assertEqual(blocked.text_replies, [ACCESS_INVALID_TEXT])
+
+    async def test_help_mentions_users_and_revoke_for_admin(self) -> None:
+        message = FakeMessage()
+        await help_command(make_update(message), make_context())
+        self.assertIn("/users", message.html_replies[0])
+        self.assertIn("/revoke", message.html_replies[0])
+
+
 class SplitMessageTests(unittest.TestCase):
     def test_short_text_is_returned_unchanged(self) -> None:
         self.assertEqual(split_message("  hello  "), ["hello"])
@@ -1135,7 +1295,7 @@ class ApplicationTests(unittest.TestCase):
         ai_client = FakeAI()
         access = make_access()
         application = build_application("123456:TEST", ai_client, access)
-        self.assertEqual(len(application.handlers[0]), 8)
+        self.assertEqual(len(application.handlers[0]), 10)
         self.assertEqual(len(application.handlers[-1]), 1)
         self.assertIs(application.bot_data["ai_client"], ai_client)
         self.assertIs(application.bot_data["access"], access)

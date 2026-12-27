@@ -15,6 +15,8 @@ allowed by the admin can use it.
 | `/echo <text>` | Repeats `<text>` |
 | `/id` | Your Telegram user ID, username and access status |
 | `/allow <@username>` (admin only) | Sends a random one-time access ID directly to that user's private chat; the code message is deleted after 10 minutes |
+| `/users` (admin only) | Lists users who currently have access |
+| `/revoke <@username>` (admin only) | Removes a user's access |
 | Plain text in a private chat | AI reply from DeepSeek (allowed users) |
 | Access ID in a private chat (not allowed yet) | Grants access if the ID is valid for the user's username |
 | `@botname <text>` in a group | AI reply from DeepSeek (allowed users) |
@@ -106,6 +108,16 @@ Open your bot in Telegram and send `/start`.
 Allowed users and pending IDs are saved in `data/access.json` (ignored by git).
 Delete that file to reset access. Running `/allow` again for the same username
 replaces any previous unused ID.
+
+### Managing users
+
+The admin can manage access in a private chat with the bot:
+
+- `/users` lists every user who currently has access (username, Telegram ID and
+  the date they were allowed).
+- `/revoke @username` removes that user's access immediately. They can no longer
+  use the AI or commands until they are allowed again with a new access ID.
+  The admin account itself can't be revoked.
 
 Send any message in a private chat to get an AI reply. In a group, add the bot
 and mention it (`@your_bot_name`) or reply to one of its messages. Press

@@ -71,6 +71,13 @@ class DeletionJob:
     delete_at: float
 
 
+@dataclass(frozen=True)
+class AllowedUser:
+    user_id: int
+    username: str
+    allowed_at: float | None = None
+
+
 def _clean_entries(value: object) -> dict[str, dict[str, object]]:
     if not isinstance(value, dict):
         return {}
@@ -203,6 +210,55 @@ class AccessControl:
             normalize_username(str(entry.get("username", ""))) == target
             for entry in self._pending.values()
         )
+
+    def list_allowed(self) -> list[AllowedUser]:
+        users: list[AllowedUser] = []
+        for key, entry in self._allowed.items():
+            try:
+                user_id = int(key)
+            except ValueError:
+                continue
+            allowed_at = entry.get("allowed_at")
+            users.append(
+                AllowedUser(
+                    user_id=user_id,
+                    username=normalize_username(str(entry.get("username", ""))),
+                    allowed_at=(
+                        float(allowed_at)
+                        if isinstance(allowed_at, (int, float))
+                        else None
+                    ),
+                )
+            )
+        users.sort(key=lambda user: user.username)
+        return users
+
+    def revoke_username(self, target_username: str) -> AllowedUser | None:
+        target = normalize_username(target_username)
+        if not target:
+            return None
+        removed: AllowedUser | None = None
+        for key, entry in list(self._allowed.items()):
+            if normalize_username(str(entry.get("username", ""))) != target:
+                continue
+            try:
+                user_id = int(key)
+            except ValueError:
+                user_id = 0
+            allowed_at = entry.get("allowed_at")
+            removed = AllowedUser(
+                user_id=user_id,
+                username=target,
+                allowed_at=(
+                    float(allowed_at)
+                    if isinstance(allowed_at, (int, float))
+                    else None
+                ),
+            )
+            self._allowed.pop(key, None)
+        if removed is not None:
+            self._save()
+        return removed
 
     def cancel_pending(self, code: str) -> None:
         if self._pending.pop(normalize_code(code), None) is not None:

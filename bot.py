@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -23,7 +24,7 @@ from telegram.ext import (
     filters,
 )
 
-from access import AccessControl, RedeemResult
+from access import AccessControl, AllowedUser, RedeemResult, normalize_username
 from ai import AIConfig, AIError, DeepSeekClient
 
 logger = logging.getLogger(__name__)
@@ -51,7 +52,9 @@ HELP_TEXT = (
 ADMIN_HELP_TEXT = (
     "\n\n<b>Admin only</b>\n"
     "/allow &lt;@username&gt; - Send a one-time access ID to that user "
-    "in their private chat (valid for {minutes} minutes)"
+    "in their private chat (valid for {minutes} minutes)\n"
+    "/users - List users who have access\n"
+    "/revoke &lt;@username&gt; - Remove a user's access"
 )
 ECHO_USAGE_TEXT = "Usage: /echo <text>\nExample: /echo Hello world"
 AI_NOT_CONFIGURED_TEXT = (
@@ -104,6 +107,18 @@ ALLOW_SENT_TEXT = (
     "One-time use only, valid for {minutes} minutes. "
     "The code message will be deleted after {minutes} minutes."
 )
+USERS_ADMIN_ONLY_TEXT = "⛔ Only the admin can use /users."
+USERS_EMPTY_TEXT = (
+    "No users have access yet.\nUse /allow @username to allow someone."
+)
+USERS_HEADER_TEXT = "👥 Users with access: {count}\n"
+USERS_MORE_TEXT = "\n... and {count} more."
+REVOKE_USAGE_TEXT = "Usage: /revoke @username\nExample: /revoke @alice"
+REVOKE_ADMIN_ONLY_TEXT = "⛔ Only the admin can use /revoke."
+REVOKE_PRIVATE_ONLY_TEXT = "Please use /revoke in a private chat with me."
+REVOKE_ADMIN_ACCOUNT_TEXT = "You can't revoke the admin's access."
+REVOKE_NOT_FOUND_TEXT = "@{username} doesn't have access."
+REVOKE_DONE_TEXT = "✅ Removed access for @{username}. They can no longer use the bot."
 CODE_DM_TEXT = (
     "🎟 The admin allowed you to use this bot.\n\n"
     "Your one-time access ID: <code>{code}</code>\n\n"
@@ -403,6 +418,71 @@ async def allow_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
+def format_allowed_users(users: list[AllowedUser], limit: int = 50) -> str:
+    if not users:
+        return USERS_EMPTY_TEXT
+    lines = [USERS_HEADER_TEXT.format(count=len(users))]
+    for index, user in enumerate(users[:limit], start=1):
+        line = f"{index}. @{user.username} (ID: {user.user_id})"
+        if user.allowed_at is not None:
+            since = datetime.fromtimestamp(user.allowed_at).strftime("%Y-%m-%d %H:%M")
+            line += f" — since {since}"
+        lines.append(line)
+    if len(users) > limit:
+        lines.append(USERS_MORE_TEXT.format(count=len(users) - limit))
+    return "\n".join(lines)
+
+
+async def list_users_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    message = update.message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+    access = get_access(context)
+    if not access.is_admin(user.id, user.username):
+        if message.chat.type == "private":
+            await message.reply_text(USERS_ADMIN_ONLY_TEXT)
+        return
+    await message.reply_text(format_allowed_users(access.list_allowed()))
+
+
+async def revoke_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+    access = get_access(context)
+    if not access.is_admin(user.id, user.username):
+        if message.chat.type == "private":
+            await message.reply_text(REVOKE_ADMIN_ONLY_TEXT)
+        return
+    if message.chat.type != "private":
+        await message.reply_text(REVOKE_PRIVATE_ONLY_TEXT)
+        return
+    args = context.args or []
+    if len(args) != 1:
+        await message.reply_text(REVOKE_USAGE_TEXT)
+        return
+    target = normalize_username(args[0])
+    if access.admin_username and target == access.admin_username:
+        await message.reply_text(REVOKE_ADMIN_ACCOUNT_TEXT)
+        return
+    removed = access.revoke_username(target)
+    if removed is None:
+        await message.reply_text(
+            REVOKE_NOT_FOUND_TEXT.format(
+                username=html.escape(target, quote=False)
+            )
+        )
+        return
+    logger.info("Admin revoked access for @%s", removed.username)
+    await message.reply_text(
+        REVOKE_DONE_TEXT.format(username=html.escape(removed.username, quote=False))
+    )
+
+
 def has_bot_mention(text: str, username: str) -> bool:
     if not username:
         return False
@@ -579,6 +659,8 @@ def build_application(
     application.add_handler(CommandHandler("echo", echo))
     application.add_handler(CommandHandler("id", show_id))
     application.add_handler(CommandHandler("allow", allow_command))
+    application.add_handler(CommandHandler("users", list_users_command))
+    application.add_handler(CommandHandler("revoke", revoke_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ai_chat))
     application.add_handler(MessageHandler(filters.COMMAND, unknown_command))
     application.add_error_handler(error_handler)

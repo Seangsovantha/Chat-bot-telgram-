@@ -22,7 +22,7 @@ allowed by the admin can use it.
 | Plain text in a private chat | AI reply from DeepSeek (allowed users with AI enabled) |
 | Access ID in a private chat (not allowed yet) | Grants access if the ID is valid for the user's username |
 | Plain text in a private chat (allowed, AI not enabled) | Tells the user AI is not enabled for their account |
-| Voice message in a private chat | Transcribes Khmer or English speech (shows `🎤 Heard (...)`) and replies with AI (allowed users with AI enabled) |
+| Voice message in a private chat | Transcribes Khmer or English speech (`🎤 Heard (...)`), shows `⏳ Thinking...` with typing animation, then edits it into the AI reply (allowed users with AI enabled) |
 | `@botname <text>` in a group | AI reply from DeepSeek (allowed users with AI enabled) |
 | Reply to one of the bot's messages in a group | AI reply from DeepSeek (allowed users with AI enabled) |
 | Voice message replying to the bot, or with a caption mentioning `@botname` | Transcribes Khmer or English speech and replies with AI (allowed users with AI enabled) |
@@ -163,8 +163,14 @@ English. The bot:
    (Khmer) and `en-US` (English) and picks the right one automatically — if the
    Khmer attempt returns Khmer script, that transcript is used, otherwise the
    English transcript is used.
-4. Replies with `🎤 Heard (Khmer): ...` or `🎤 Heard (English): ...` and then
-   sends the transcript to DeepSeek for the AI reply.
+4. Replies with `🎤 Heard (Khmer): ...` or `🎤 Heard (English): ...`, then sends
+   a waiting message `⏳ Thinking...` and keeps Telegram's typing animation
+   alive (repeated `sendChatAction`) while it waits for DeepSeek.
+5. Edits the `⏳ Thinking...` message into the AI reply as soon as it arrives.
+   If the AI fails, the waiting message is edited into the error message. Long
+   replies are split: the first part replaces the waiting message and the rest
+   are sent as follow-up messages. The same typing animation also runs for text
+   messages while the AI is thinking.
 
 Voice messages require internet access. If the audio cannot be understood or
 the speech service is unavailable, the bot replies with a friendly error.

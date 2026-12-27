@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html
 import logging
 import os
@@ -85,6 +86,8 @@ VOICE_ERROR_TEXT = (
     "Please try again or send text instead."
 )
 VOICE_HEARD_TEXT = "🎤 Heard ({language}): {text}"
+WAITING_REPLY_TEXT = "⏳ Thinking..."
+TYPING_INTERVAL_SECONDS = 4.0
 AI_NOT_ENABLED_TEXT = (
     "🔒 AI is not enabled for your account.\n"
     "Ask the admin to enable AI for your username."
@@ -738,15 +741,88 @@ def split_message(text: str, limit: int = MESSAGE_CHUNK_SIZE) -> list[str]:
     return chunks
 
 
-async def send_long_text(
-    message: Message, context: ContextTypes.DEFAULT_TYPE, text: str
+class TypingIndicator:
+    """Keeps Telegram's typing animation alive while a slow task runs."""
+
+    def __init__(
+        self,
+        bot: Bot,
+        chat_id: int,
+        action: str = ChatAction.TYPING,
+        interval: float | None = None,
+    ) -> None:
+        self._bot = bot
+        self._chat_id = chat_id
+        self._action = action
+        self._interval = (
+            TYPING_INTERVAL_SECONDS if interval is None else interval
+        )
+        self._task: asyncio.Task[None] | None = None
+
+    async def _send(self) -> None:
+        try:
+            await self._bot.send_chat_action(
+                chat_id=self._chat_id, action=self._action
+            )
+        except TelegramError:
+            logger.debug("Could not send chat action", exc_info=True)
+
+    async def _keep_sending(self) -> None:
+        while True:
+            await asyncio.sleep(self._interval)
+            await self._send()
+
+    async def __aenter__(self) -> TypingIndicator:
+        await self._send()
+        self._task = asyncio.create_task(
+            self._keep_sending(), name=f"chat-action-{self._chat_id}"
+        )
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        task = self._task
+        self._task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+async def send_waiting_message(message: Message) -> Message:
+    return await message.reply_text(WAITING_REPLY_TEXT)
+
+
+async def deliver_text(
+    message: Message,
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str,
+    *,
+    waiting: Message | None = None,
 ) -> None:
     chunks = split_message(text)
     if not chunks:
+        if waiting is not None:
+            try:
+                await waiting.delete()
+            except TelegramError:
+                logger.debug("Could not delete waiting message", exc_info=True)
         return
-    await message.reply_text(chunks[0])
+    if waiting is not None:
+        try:
+            await waiting.edit_text(chunks[0])
+        except TelegramError:
+            logger.debug("Could not edit waiting message", exc_info=True)
+            await message.reply_text(chunks[0])
+    else:
+        await message.reply_text(chunks[0])
     for chunk in chunks[1:]:
         await context.bot.send_message(chat_id=message.chat_id, text=chunk)
+
+
+async def send_long_text(
+    message: Message, context: ContextTypes.DEFAULT_TYPE, text: str
+) -> None:
+    await deliver_text(message, context, text)
 
 
 async def send_redeem_result(
@@ -808,21 +884,15 @@ async def ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_private:
         prompt = strip_bot_mention(prompt, username) or "Hello"
 
-    try:
-        await context.bot.send_chat_action(
-            chat_id=message.chat_id, action=ChatAction.TYPING
-        )
-    except TelegramError:
-        logger.debug("Could not send typing action", exc_info=True)
+    async with TypingIndicator(context.bot, message.chat_id):
+        try:
+            answer = await ai_client.reply(prompt)
+        except AIError as exc:
+            logger.error("AI reply failed: %s", exc)
+            await message.reply_text(AI_ERROR_TEXT)
+            return
 
-    try:
-        answer = await ai_client.reply(prompt)
-    except AIError as exc:
-        logger.error("AI reply failed: %s", exc)
-        await message.reply_text(AI_ERROR_TEXT)
-        return
-
-    await send_long_text(message, context, answer)
+        await send_long_text(message, context, answer)
 
 
 async def voice_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -861,27 +931,21 @@ async def voice_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await message.reply_text(AI_NOT_CONFIGURED_TEXT)
         return
 
-    try:
-        await context.bot.send_chat_action(
-            chat_id=message.chat_id, action=ChatAction.TYPING
-        )
-    except TelegramError:
-        logger.debug("Could not send typing action", exc_info=True)
+    async with TypingIndicator(context.bot, message.chat_id):
+        try:
+            voice_file = await context.bot.get_file(message.voice.file_id)
+            audio = bytes(await voice_file.download_as_bytearray())
+        except TelegramError as exc:
+            logger.error("Could not download voice message: %s", exc)
+            await message.reply_text(VOICE_ERROR_TEXT)
+            return
 
-    try:
-        voice_file = await context.bot.get_file(message.voice.file_id)
-        audio = bytes(await voice_file.download_as_bytearray())
-    except TelegramError as exc:
-        logger.error("Could not download voice message: %s", exc)
-        await message.reply_text(VOICE_ERROR_TEXT)
-        return
-
-    try:
-        transcript: Transcript = await speech.transcribe(audio)
-    except SpeechError as exc:
-        logger.error("Voice transcription failed: %s", exc)
-        await message.reply_text(VOICE_ERROR_TEXT)
-        return
+        try:
+            transcript: Transcript = await speech.transcribe(audio)
+        except SpeechError as exc:
+            logger.error("Voice transcription failed: %s", exc)
+            await message.reply_text(VOICE_ERROR_TEXT)
+            return
 
     await message.reply_text(
         VOICE_HEARD_TEXT.format(
@@ -889,14 +953,16 @@ async def voice_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
     )
 
-    try:
-        answer = await ai_client.reply(transcript.text)
-    except AIError as exc:
-        logger.error("AI reply failed: %s", exc)
-        await message.reply_text(AI_ERROR_TEXT)
-        return
+    async with TypingIndicator(context.bot, message.chat_id):
+        waiting = await send_waiting_message(message)
+        try:
+            answer = await ai_client.reply(transcript.text)
+        except AIError as exc:
+            logger.error("AI reply failed: %s", exc)
+            await deliver_text(message, context, AI_ERROR_TEXT, waiting=waiting)
+            return
 
-    await send_long_text(message, context, answer)
+        await deliver_text(message, context, answer, waiting=waiting)
 
 
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

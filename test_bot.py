@@ -77,12 +77,15 @@ from bot import (
     VOICE_ERROR_TEXT,
     VOICE_HEARD_TEXT,
     VOICE_NOT_CONFIGURED_TEXT,
+    WAITING_REPLY_TEXT,
     DeletionScheduler,
+    TypingIndicator,
     ai_chat,
     ai_command,
     allow_command,
     build_application,
     build_code_dm_text,
+    deliver_text,
     echo,
     format_allowed_users,
     get_token,
@@ -106,8 +109,20 @@ ADMIN_ID = 100
 
 
 class FakeSentMessage:
-    def __init__(self, message_id: int) -> None:
+    def __init__(self, message_id: int, text: str = "") -> None:
         self.message_id = message_id
+        self.text = text
+        self.edits: list[str] = []
+        self.deleted = False
+
+    async def edit_text(self, text: str, **kwargs: object) -> FakeSentMessage:
+        self.text = text
+        self.edits.append(text)
+        return self
+
+    async def delete(self) -> bool:
+        self.deleted = True
+        return True
 
 
 class FakeFile:
@@ -143,7 +158,7 @@ class FakeBot:
         self.sent_messages.append((chat_id, text))
         self.sent_html.append((chat_id, text, parse_mode))
         self._next_message_id += 1
-        return FakeSentMessage(self._next_message_id)
+        return FakeSentMessage(self._next_message_id, text)
 
     async def delete_message(self, chat_id: int, message_id: int) -> bool:
         self.deleted_messages.append((chat_id, message_id))
@@ -182,9 +197,13 @@ class FakeMessage:
         self.caption = caption
         self.text_replies: list[str] = []
         self.html_replies: list[str] = []
+        self.reply_objects: list[FakeSentMessage] = []
 
-    async def reply_text(self, text: str, **kwargs: object) -> None:
+    async def reply_text(self, text: str, **kwargs: object) -> FakeSentMessage:
         self.text_replies.append(text)
+        sent = FakeSentMessage(7000 + len(self.reply_objects), text)
+        self.reply_objects.append(sent)
+        return sent
 
     async def reply_html(self, text: str, **kwargs: object) -> None:
         self.html_replies.append(text)
@@ -2237,11 +2256,16 @@ class VoiceHandlerTests(unittest.IsolatedAsyncioTestCase):
             message.text_replies,
             [
                 VOICE_HEARD_TEXT.format(language="Khmer", text="សូមស្វាគមន៍"),
-                "សូមស្វាគមន៍ដែរ",
+                WAITING_REPLY_TEXT,
             ],
         )
+        waiting = message.reply_objects[-1]
+        self.assertEqual(waiting.text, "សូមស្វាគមន៍ដែរ")
+        self.assertEqual(waiting.edits, ["សូមស្វាគមន៍ដែរ"])
         self.assertEqual(ai_client.prompts, ["សូមស្វាគមន៍"])
-        self.assertIn((42, "typing"), bot.chat_actions)
+        self.assertTrue(bot.chat_actions)
+        self.assertTrue(all(action == (42, "typing") for action in bot.chat_actions))
+        self.assertGreaterEqual(len(bot.chat_actions), 2)
 
     async def test_english_voice_transcript_is_sent_to_ai(self) -> None:
         access = self.make_voice_access()
@@ -2269,6 +2293,7 @@ class VoiceHandlerTests(unittest.IsolatedAsyncioTestCase):
                 language="English", text="Hello how are you today"
             ),
         )
+        self.assertEqual(message.reply_objects[-1].edits, ["I am fine"])
         self.assertEqual(ai_client.prompts, ["Hello how are you today"])
 
     async def test_unauthorized_private_voice_asks_for_access(self) -> None:
@@ -2344,7 +2369,7 @@ class VoiceHandlerTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         self.assertEqual(ai_client.prompts, ["Hello there"])
-        self.assertEqual(message.text_replies[-1], "Answer")
+        self.assertEqual(message.reply_objects[-1].edits, ["Answer"])
 
     async def test_group_voice_caption_mention_is_processed(self) -> None:
         access = self.make_voice_access()
@@ -2414,9 +2439,10 @@ class VoiceHandlerTests(unittest.IsolatedAsyncioTestCase):
             message.text_replies,
             [
                 VOICE_HEARD_TEXT.format(language="English", text="Hello there"),
-                AI_ERROR_TEXT,
+                WAITING_REPLY_TEXT,
             ],
         )
+        self.assertEqual(message.reply_objects[-1].edits, [AI_ERROR_TEXT])
 
     async def test_admin_can_use_voice_without_ai_grant(self) -> None:
         bot = self.make_voice_bot(FakeBot())
@@ -2431,7 +2457,75 @@ class VoiceHandlerTests(unittest.IsolatedAsyncioTestCase):
                 speech=FakeSpeech(),
             ),
         )
-        self.assertEqual(message.text_replies[-1], "Admin answer")
+        self.assertEqual(message.text_replies, [
+            VOICE_HEARD_TEXT.format(language="English", text="Hello there"),
+            WAITING_REPLY_TEXT,
+        ])
+        self.assertEqual(message.reply_objects[-1].edits, ["Admin answer"])
+
+    async def test_voice_waiting_message_edited_with_long_answer(self) -> None:
+        access = self.make_voice_access()
+        bot = self.make_voice_bot(FakeBot())
+        message = self.make_voice_message()
+        await voice_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(
+                ai_client=FakeAI(reply_text="a" * 4500),
+                bot=bot,
+                access=access,
+                speech=FakeSpeech(),
+            ),
+        )
+        waiting = message.reply_objects[-1]
+        self.assertEqual(waiting.edits, ["a" * 4000])
+        self.assertEqual(bot.sent_messages, [(42, "a" * 500)])
+
+    async def test_voice_waiting_message_sent_before_ai_reply(self) -> None:
+        access = self.make_voice_access()
+        bot = self.make_voice_bot(FakeBot())
+        order: list[str] = []
+
+        class RecordingAI:
+            async def reply(self, text: str) -> str:
+                awaiting = message.reply_objects[-1]
+                order.append(f"ai-called-after:{awaiting.text}")
+                return "Final answer"
+
+        message = self.make_voice_message()
+        await voice_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(
+                ai_client=RecordingAI(),
+                bot=bot,
+                access=access,
+                speech=FakeSpeech(),
+            ),
+        )
+        self.assertEqual(order, [f"ai-called-after:{WAITING_REPLY_TEXT}"])
+        self.assertEqual(message.reply_objects[-1].text, "Final answer")
+
+    async def test_voice_typing_action_repeats_while_waiting(self) -> None:
+        access = self.make_voice_access()
+        bot = self.make_voice_bot(FakeBot())
+        message = self.make_voice_message()
+
+        class SlowAI:
+            async def reply(self, text: str) -> str:
+                await asyncio.sleep(0.06)
+                return "Slow answer"
+
+        with patch("bot.TYPING_INTERVAL_SECONDS", 0.01):
+            await voice_chat(
+                make_update(message, user_id=200, username="alice_1"),
+                make_context(
+                    ai_client=SlowAI(),
+                    bot=bot,
+                    access=access,
+                    speech=FakeSpeech(),
+                ),
+            )
+        self.assertGreaterEqual(len(bot.chat_actions), 3)
+        self.assertEqual(message.reply_objects[-1].text, "Slow answer")
 
     async def test_invalid_audio_in_real_speech_returns_error(self) -> None:
         access = self.make_voice_access()
@@ -2449,6 +2543,68 @@ class VoiceHandlerTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         self.assertEqual(message.text_replies, [VOICE_ERROR_TEXT])
+
+
+class TypingIndicatorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sends_first_action_immediately(self) -> None:
+        bot = FakeBot()
+        async with TypingIndicator(bot, 42, interval=60.0):
+            self.assertEqual(bot.chat_actions, [(42, "typing")])
+        self.assertEqual(bot.chat_actions, [(42, "typing")])
+
+    async def test_repeats_action_until_exit(self) -> None:
+        bot = FakeBot()
+        async with TypingIndicator(bot, 42, interval=0.01):
+            await asyncio.sleep(0.045)
+        self.assertGreaterEqual(len(bot.chat_actions), 3)
+        self.assertTrue(
+            all(action == (42, "typing") for action in bot.chat_actions)
+        )
+        count_after_exit = len(bot.chat_actions)
+        await asyncio.sleep(0.03)
+        self.assertEqual(len(bot.chat_actions), count_after_exit)
+
+    async def test_errors_are_ignored(self) -> None:
+        class FailingBot(FakeBot):
+            async def send_chat_action(self, chat_id: int, action: str) -> None:
+                raise TelegramError("Too Many Requests")
+
+        bot = FailingBot()
+        async with TypingIndicator(bot, 42, interval=0.01):
+            await asyncio.sleep(0.03)
+
+
+class DeliverTextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_edits_waiting_message_with_first_chunk(self) -> None:
+        message = FakeMessage()
+        waiting = FakeSentMessage(1, WAITING_REPLY_TEXT)
+        bot = FakeBot()
+        await deliver_text(
+            message, make_context(bot=bot), "a" * 4500, waiting=waiting
+        )
+        self.assertEqual(waiting.edits, ["a" * 4000])
+        self.assertEqual(bot.sent_messages, [(42, "a" * 500)])
+
+    async def test_falls_back_to_reply_when_edit_fails(self) -> None:
+        class EditFailingMessage:
+            async def edit_text(self, text: str, **kwargs: object) -> None:
+                raise TelegramError("message to edit not found")
+
+        message = FakeMessage()
+        await deliver_text(
+            message,
+            make_context(),
+            "Answer",
+            waiting=EditFailingMessage(),  # type: ignore[arg-type]
+        )
+        self.assertEqual(message.text_replies, ["Answer"])
+
+    async def test_empty_text_deletes_waiting_message(self) -> None:
+        message = FakeMessage()
+        waiting = FakeSentMessage(1, WAITING_REPLY_TEXT)
+        await deliver_text(message, make_context(), "   ", waiting=waiting)
+        self.assertTrue(waiting.deleted)
+        self.assertEqual(message.text_replies, [])
 
 
 class ApplicationTests(unittest.TestCase):

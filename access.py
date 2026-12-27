@@ -64,6 +64,13 @@ class RedeemResult:
     username: str | None = None
 
 
+@dataclass(frozen=True)
+class DeletionJob:
+    chat_id: int
+    message_id: int
+    delete_at: float
+
+
 def _clean_entries(value: object) -> dict[str, dict[str, object]]:
     if not isinstance(value, dict):
         return {}
@@ -91,12 +98,20 @@ class AccessControl:
         self._clock = clock
         self._admin_username = normalize_username(admin_username or "") or None
 
-        stored_admin, self._allowed, self._pending = self._load()
+        stored = self._load()
+        stored_admin = stored[0]
+        self._users = stored[1]
+        self._allowed = stored[2]
+        self._pending = stored[3]
+        self._deletions = stored[4]
         self._admin_id = admin_id if admin_id is not None else stored_admin
         if self._admin_id is not None and stored_admin != self._admin_id:
             self._save()
         if self._purge_expired(self._clock()):
             self._save()
+
+    def now(self) -> float:
+        return self._clock()
 
     @classmethod
     def from_env(cls, path: Path | None = None) -> AccessControl:
@@ -144,6 +159,86 @@ class AccessControl:
 
     def has_access(self, user_id: int, username: str | None) -> bool:
         return self.is_admin(user_id, username) or self.is_allowed(user_id)
+
+    def remember_user(
+        self, user_id: int, username: str, *, private_chat: bool
+    ) -> None:
+        normalized = normalize_username(username)
+        if not normalized:
+            return
+        key = str(user_id)
+        current = self._users.get(key)
+        already_private = current is not None and current.get("private") is True
+        if (
+            current is not None
+            and current.get("username") == normalized
+            and (already_private or not private_chat)
+        ):
+            return
+        self._users[key] = {
+            "username": normalized,
+            "private": already_private or private_chat,
+            "seen_at": self._clock(),
+        }
+        self._save()
+
+    def find_private_user_id(self, username: str) -> int | None:
+        target = normalize_username(username)
+        if not target:
+            return None
+        for key, entry in self._users.items():
+            if (
+                entry.get("private") is True
+                and normalize_username(str(entry.get("username", ""))) == target
+            ):
+                try:
+                    return int(key)
+                except ValueError:
+                    continue
+        return None
+
+    def has_pending(self, username: str) -> bool:
+        target = normalize_username(username)
+        return any(
+            normalize_username(str(entry.get("username", ""))) == target
+            for entry in self._pending.values()
+        )
+
+    def cancel_pending(self, code: str) -> None:
+        if self._pending.pop(normalize_code(code), None) is not None:
+            self._save()
+
+    def add_deletion(self, *, chat_id: int, message_id: int, delete_at: float) -> None:
+        self._deletions[f"{chat_id}:{message_id}"] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "delete_at": delete_at,
+        }
+        self._save()
+
+    def remove_deletion(self, chat_id: int, message_id: int) -> None:
+        if self._deletions.pop(f"{chat_id}:{message_id}", None) is not None:
+            self._save()
+
+    def pending_deletions(self) -> list[DeletionJob]:
+        jobs: list[DeletionJob] = []
+        for entry in self._deletions.values():
+            chat_id = entry.get("chat_id")
+            message_id = entry.get("message_id")
+            delete_at = entry.get("delete_at")
+            if (
+                isinstance(chat_id, int)
+                and isinstance(message_id, int)
+                and isinstance(delete_at, (int, float))
+            ):
+                jobs.append(
+                    DeletionJob(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        delete_at=float(delete_at),
+                    )
+                )
+        return jobs
 
     def allow_username(self, target_username: str, *, created_by: int) -> AllowResult:
         username = normalize_username(target_username)
@@ -234,21 +329,36 @@ class AccessControl:
 
     def _load(
         self,
-    ) -> tuple[int | None, dict[str, dict[str, object]], dict[str, dict[str, object]]]:
+    ) -> tuple[
+        int | None,
+        dict[str, dict[str, object]],
+        dict[str, dict[str, object]],
+        dict[str, dict[str, object]],
+        dict[str, dict[str, object]],
+    ]:
+        empty: tuple[
+            int | None,
+            dict[str, dict[str, object]],
+            dict[str, dict[str, object]],
+            dict[str, dict[str, object]],
+            dict[str, dict[str, object]],
+        ] = (None, {}, {}, {}, {})
         if self.path is None or not self.path.exists():
-            return None, {}, {}
+            return empty
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             logger.warning("Could not read %s; starting with empty access data.", self.path)
-            return None, {}, {}
+            return empty
         if not isinstance(raw, dict):
-            return None, {}, {}
+            return empty
         admin_id = raw.get("admin_id")
         return (
             admin_id if isinstance(admin_id, int) else None,
+            _clean_entries(raw.get("users")),
             _clean_entries(raw.get("allowed")),
             _clean_entries(raw.get("pending")),
+            _clean_entries(raw.get("deletions")),
         )
 
     def _save(self) -> None:
@@ -256,8 +366,10 @@ class AccessControl:
             return
         payload = {
             "admin_id": self._admin_id,
+            "users": self._users,
             "allowed": self._allowed,
             "pending": self._pending,
+            "deletions": self._deletions,
         }
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)

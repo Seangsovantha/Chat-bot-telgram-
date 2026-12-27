@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import os
@@ -10,14 +11,15 @@ import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
-from telegram import Message, Update, User
-from telegram.constants import ChatAction
+from telegram import Bot, Message, Update, User
+from telegram.constants import ChatAction, ParseMode
 from telegram.error import InvalidToken, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -48,8 +50,8 @@ HELP_TEXT = (
 )
 ADMIN_HELP_TEXT = (
     "\n\n<b>Admin only</b>\n"
-    "/allow &lt;@username&gt; - Generate a one-time access ID "
-    "valid for {minutes} minutes"
+    "/allow &lt;@username&gt; - Send a one-time access ID to that user "
+    "in their private chat (valid for {minutes} minutes)"
 )
 ECHO_USAGE_TEXT = "Usage: /echo <text>\nExample: /echo Hello world"
 AI_NOT_CONFIGURED_TEXT = (
@@ -61,8 +63,9 @@ AI_ERROR_TEXT = (
 )
 ACCESS_REQUIRED_TEXT = (
     "🔒 This bot is private.\n\n"
-    "Send your access ID to continue. "
-    "The admin can generate one for your Telegram username."
+    "Ask the admin to allow your Telegram username. "
+    "Once you are allowed, I will send you a one-time access ID in this chat — "
+    "send that ID back to me to activate access."
 )
 ACCESS_INVALID_TEXT = (
     "❌ Invalid access ID. Check the code and try again."
@@ -87,10 +90,25 @@ ALLOW_ADMIN_ONLY_TEXT = "⛔ Only the admin can use /allow."
 ALLOW_PRIVATE_ONLY_TEXT = "Please use /allow in a private chat with me."
 ALLOW_ALREADY_TEXT = "@{username} already has access."
 ALLOW_ADMIN_ACCOUNT_TEXT = "You are the admin and already have full access."
-ALLOW_CREATED_TEXT = (
-    "🎟 Access ID for @{username}: <code>{code}</code>\n\n"
-    "Valid for {minutes} minutes. One-time use only.\n"
-    "Send this ID to @{username}; they must send it to me in a private chat."
+ALLOW_NOT_STARTED_TEXT = (
+    "I can't send a code to @{username} yet because they haven't opened this bot.\n"
+    "Ask them to open the bot and send /start, then run /allow @{username} again."
+)
+ALLOW_SEND_FAILED_TEXT = (
+    "❌ I couldn't send the access ID to @{username}. "
+    "Ask them to open this bot, unblock it if needed, and send /start; "
+    "then run /allow @{username} again."
+)
+ALLOW_SENT_TEXT = (
+    "✅ Access ID for @{username} was sent to their private chat with this bot.\n"
+    "One-time use only, valid for {minutes} minutes. "
+    "The code message will be deleted after {minutes} minutes."
+)
+CODE_DM_TEXT = (
+    "🎟 The admin allowed you to use this bot.\n\n"
+    "Your one-time access ID: <code>{code}</code>\n\n"
+    "Send this ID to me in this chat within {minutes} minutes to activate access. "
+    "This message will be deleted after {minutes} minutes."
 )
 
 
@@ -124,6 +142,109 @@ def get_access(context: ContextTypes.DEFAULT_TYPE) -> AccessControl:
 
 def ttl_minutes(access: AccessControl) -> int:
     return max(1, round(access.ttl_seconds / 60))
+
+
+class DeletionScheduler:
+    """Deletes bot messages after a delay and remembers them across restarts."""
+
+    def __init__(self, bot: Bot, access: AccessControl) -> None:
+        self._bot = bot
+        self._access = access
+        self._tasks: dict[tuple[int, int], asyncio.Task[None]] = {}
+
+    def schedule(self, chat_id: int, message_id: int, delay: float) -> None:
+        key = (chat_id, message_id)
+        existing = self._tasks.pop(key, None)
+        if existing is not None and not existing.done():
+            existing.cancel()
+        task = asyncio.create_task(
+            self._delete_later(chat_id, message_id, delay),
+            name=f"delete-message-{chat_id}-{message_id}",
+        )
+        self._tasks[key] = task
+        task.add_done_callback(lambda done: self._forget(key, done))
+
+    def _forget(self, key: tuple[int, int], task: asyncio.Task[None]) -> None:
+        if self._tasks.get(key) is task:
+            self._tasks.pop(key, None)
+
+    async def _delete_later(
+        self, chat_id: int, message_id: int, delay: float
+    ) -> None:
+        if delay > 0:
+            await asyncio.sleep(delay)
+        try:
+            await self._bot.delete_message(
+                chat_id=chat_id, message_id=message_id
+            )
+        except TelegramError:
+            logger.debug(
+                "Could not delete message %s in chat %s",
+                message_id,
+                chat_id,
+                exc_info=True,
+            )
+        self._access.remove_deletion(chat_id, message_id)
+
+    async def shutdown(self) -> None:
+        tasks = list(self._tasks.values())
+        self._tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def schedule_code_deletion(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    message_id: int,
+    delay: float,
+) -> None:
+    access = get_access(context)
+    access.add_deletion(
+        chat_id=chat_id,
+        message_id=message_id,
+        delete_at=access.now() + delay,
+    )
+    scheduler = context.bot_data.get("deletion_scheduler")
+    if scheduler is not None:
+        scheduler.schedule(chat_id=chat_id, message_id=message_id, delay=delay)
+
+
+async def track_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    message = update.effective_message
+    if user is None or not user.username:
+        return
+    is_private = message is not None and message.chat.type == "private"
+    get_access(context).remember_user(
+        user.id, user.username, private_chat=is_private
+    )
+
+
+async def restore_scheduled_deletions(application: Application) -> None:
+    access: AccessControl | None = application.bot_data.get("access")
+    scheduler: DeletionScheduler | None = application.bot_data.get(
+        "deletion_scheduler"
+    )
+    if access is None or scheduler is None:
+        return
+    now = access.now()
+    for job in access.pending_deletions():
+        scheduler.schedule(
+            chat_id=job.chat_id,
+            message_id=job.message_id,
+            delay=max(0.0, job.delete_at - now),
+        )
+
+
+async def shutdown_deletion_scheduler(application: Application) -> None:
+    scheduler: DeletionScheduler | None = application.bot_data.get(
+        "deletion_scheduler"
+    )
+    if scheduler is not None:
+        await scheduler.shutdown()
 
 
 async def ensure_access(
@@ -248,12 +369,37 @@ async def allow_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     if result.access_id is None:
         return
-    await message.reply_html(
-        ALLOW_CREATED_TEXT.format(
-            username=html.escape(result.username, quote=False),
-            code=html.escape(result.access_id.display_code),
-            minutes=ttl_minutes(access),
+    safe_username = html.escape(result.username, quote=False)
+    minutes = ttl_minutes(access)
+    target_id = access.find_private_user_id(result.username)
+    if target_id is None:
+        access.cancel_pending(result.access_id.code)
+        await message.reply_text(
+            ALLOW_NOT_STARTED_TEXT.format(username=safe_username)
         )
+        return
+
+    code_text = html.escape(result.access_id.display_code)
+    try:
+        sent = await context.bot.send_message(
+            chat_id=target_id,
+            text=CODE_DM_TEXT.format(code=code_text, minutes=minutes),
+            parse_mode=ParseMode.HTML,
+        )
+    except TelegramError as exc:
+        logger.warning(
+            "Could not send access ID to @%s: %s", result.username, exc
+        )
+        access.cancel_pending(result.access_id.code)
+        await message.reply_text(
+            ALLOW_SEND_FAILED_TEXT.format(username=safe_username)
+        )
+        return
+
+    delay = max(0.0, result.access_id.expires_at - access.now())
+    schedule_code_deletion(context, target_id, sent.message_id, delay)
+    await message.reply_text(
+        ALLOW_SENT_TEXT.format(username=safe_username, minutes=minutes)
     )
 
 
@@ -413,11 +559,20 @@ def build_application(
         .get_updates_read_timeout(35.0)
         .get_updates_write_timeout(30.0)
         .get_updates_pool_timeout(10.0)
+        .post_init(restore_scheduled_deletions)
+        .post_shutdown(shutdown_deletion_scheduler)
         .build()
     )
+    access = access_control or AccessControl()
     application.bot_data["ai_client"] = ai_client
-    application.bot_data["access"] = access_control or AccessControl()
+    application.bot_data["access"] = access
+    application.bot_data["deletion_scheduler"] = DeletionScheduler(
+        application.bot, access
+    )
 
+    application.add_handler(
+        TypeHandler(Update, track_user), group=-1
+    )
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("ping", ping))

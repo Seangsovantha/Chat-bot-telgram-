@@ -1,3 +1,5 @@
+import asyncio
+import json
 import os
 import re
 import tempfile
@@ -8,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
+from telegram.error import TelegramError
 
 import ai
 from access import CODE_ALPHABET, AccessControl
@@ -24,9 +27,14 @@ from bot import (
     ALLOW_ADMIN_ONLY_TEXT,
     ALLOW_ALREADY_TEXT,
     ALLOW_INVALID_USERNAME_TEXT,
+    ALLOW_NOT_STARTED_TEXT,
     ALLOW_PRIVATE_ONLY_TEXT,
+    ALLOW_SEND_FAILED_TEXT,
+    ALLOW_SENT_TEXT,
     ALLOW_USAGE_TEXT,
+    CODE_DM_TEXT,
     ECHO_USAGE_TEXT,
+    DeletionScheduler,
     ai_chat,
     allow_command,
     build_application,
@@ -35,14 +43,21 @@ from bot import (
     has_bot_mention,
     help_command,
     ping,
+    restore_scheduled_deletions,
     show_id,
     split_message,
     start,
     strip_bot_mention,
+    track_user,
     unknown_command,
 )
 
 ADMIN_ID = 100
+
+
+class FakeSentMessage:
+    def __init__(self, message_id: int) -> None:
+        self.message_id = message_id
 
 
 class FakeBot:
@@ -51,12 +66,35 @@ class FakeBot:
         self.id = bot_id
         self.chat_actions: list[tuple[int, str]] = []
         self.sent_messages: list[tuple[int, str]] = []
+        self.sent_html: list[tuple[int, str, str | None]] = []
+        self.deleted_messages: list[tuple[int, int]] = []
+        self.fail_send_to: int | None = None
+        self._next_message_id = 5000
 
     async def send_chat_action(self, chat_id: int, action: str) -> None:
         self.chat_actions.append((chat_id, action))
 
-    async def send_message(self, chat_id: int, text: str) -> None:
+    async def send_message(
+        self, chat_id: int, text: str, parse_mode: str | None = None
+    ) -> FakeSentMessage:
+        if self.fail_send_to is not None and chat_id == self.fail_send_to:
+            raise TelegramError("Forbidden: bot can't initiate conversation")
         self.sent_messages.append((chat_id, text))
+        self.sent_html.append((chat_id, text, parse_mode))
+        self._next_message_id += 1
+        return FakeSentMessage(self._next_message_id)
+
+    async def delete_message(self, chat_id: int, message_id: int) -> bool:
+        self.deleted_messages.append((chat_id, message_id))
+        return True
+
+
+class FakeScheduler:
+    def __init__(self) -> None:
+        self.scheduled: list[tuple[int, int, float]] = []
+
+    def schedule(self, chat_id: int, message_id: int, delay: float) -> None:
+        self.scheduled.append((chat_id, message_id, delay))
 
 
 class FakeMessage:
@@ -140,12 +178,16 @@ def make_context(
     bot: FakeBot | None = None,
     access: AccessControl | None = None,
     args: list[str] | None = None,
+    scheduler: FakeScheduler | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         bot=bot or FakeBot(),
         bot_data={
             "ai_client": ai_client,
             "access": access if access is not None else make_access(),
+            "deletion_scheduler": (
+                scheduler if scheduler is not None else FakeScheduler()
+            ),
         },
         args=args,
     )
@@ -476,6 +518,55 @@ class AccessControlTests(unittest.TestCase):
                 "ok",
             )
 
+    def test_remember_user_requires_private_chat_for_dm_lookup(self) -> None:
+        access = make_access()
+        access.remember_user(200, "@Alice_1", private_chat=False)
+        self.assertIsNone(access.find_private_user_id("alice_1"))
+        access.remember_user(200, "alice_1", private_chat=True)
+        self.assertEqual(access.find_private_user_id("@ALICE_1"), 200)
+        self.assertIsNone(access.find_private_user_id("bob_1"))
+
+    def test_remembered_users_persist_to_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "access.json"
+            access = make_access(path=path)
+            access.remember_user(200, "alice_1", private_chat=True)
+            reloaded = make_access(path=path)
+            self.assertEqual(reloaded.find_private_user_id("alice_1"), 200)
+
+    def test_dm_deletions_persist_and_can_be_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "access.json"
+            clock = FakeClock(1000.0)
+            access = make_access(clock=clock, path=path)
+            access.add_deletion(chat_id=200, message_id=55, delete_at=1600.0)
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIn("deletions", stored)
+
+            reloaded = make_access(clock=clock, path=path)
+            jobs = reloaded.pending_deletions()
+            self.assertEqual(len(jobs), 1)
+            self.assertEqual(jobs[0].chat_id, 200)
+            self.assertEqual(jobs[0].message_id, 55)
+            self.assertEqual(jobs[0].delete_at, 1600.0)
+
+            reloaded.remove_deletion(200, 55)
+            self.assertEqual(make_access(clock=clock, path=path).pending_deletions(), [])
+
+    def test_cancel_pending_and_has_pending(self) -> None:
+        access = make_access()
+        result = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert result.access_id is not None
+        self.assertTrue(access.has_pending("ALICE_1"))
+        access.cancel_pending(result.access_id.code)
+        self.assertFalse(access.has_pending("alice_1"))
+        self.assertEqual(
+            access.redeem(
+                result.access_id.code, user_id=200, username="alice_1"
+            ).status,
+            "invalid",
+        )
+
 
 class AccessHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_unauthorized_start_asks_for_access_id(self) -> None:
@@ -579,26 +670,129 @@ class AccessHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mention.text_replies, [])
         self.assertEqual(mention.html_replies, [])
 
-    async def test_admin_allow_generates_one_time_code(self) -> None:
+    async def test_admin_allow_sends_code_to_user_and_schedules_deletion(self) -> None:
         access = make_access()
+        access.remember_user(200, "alice_1", private_chat=True)
+        bot = FakeBot()
+        scheduler = FakeScheduler()
         message = FakeMessage()
         await allow_command(
             make_update(message),
-            make_context(access=access, args=["@alice_1"]),
+            make_context(
+                bot=bot, access=access, args=["@alice_1"], scheduler=scheduler
+            ),
         )
-        self.assertEqual(len(message.html_replies), 1)
-        reply = message.html_replies[0]
-        self.assertIn("@alice_1", reply)
-        self.assertIn("10 minutes", reply)
-        match = re.search(r"<code>([A-Z0-9-]+)</code>", reply)
+        self.assertEqual(len(bot.sent_html), 1)
+        chat_id, dm_text, parse_mode = bot.sent_html[0]
+        self.assertEqual(chat_id, 200)
+        self.assertEqual(parse_mode, "HTML")
+        match = re.search(r"<code>([A-Z0-9-]+)</code>", dm_text)
         self.assertIsNotNone(match)
         assert match is not None
+        display_code = match.group(1)
+        code = display_code.replace("-", "")
         self.assertEqual(
-            access.redeem(
-                match.group(1), user_id=200, username="alice_1"
-            ).status,
+            dm_text, CODE_DM_TEXT.format(code=display_code, minutes=10)
+        )
+        self.assertEqual(scheduler.scheduled, [(200, 5001, 600.0)])
+        deletions = access.pending_deletions()
+        self.assertEqual(len(deletions), 1)
+        self.assertEqual((deletions[0].chat_id, deletions[0].message_id), (200, 5001))
+        self.assertEqual(deletions[0].delete_at, 1600.0)
+        self.assertEqual(
+            access.redeem(code, user_id=200, username="alice_1").status,
             "ok",
         )
+
+    async def test_admin_allow_confirms_to_admin_without_showing_code(self) -> None:
+        access = make_access()
+        access.remember_user(200, "alice_1", private_chat=True)
+        bot = FakeBot()
+        message = FakeMessage()
+        await allow_command(
+            make_update(message),
+            make_context(bot=bot, access=access, args=["@alice_1"]),
+        )
+        self.assertEqual(
+            message.text_replies,
+            [ALLOW_SENT_TEXT.format(username="alice_1", minutes=10)],
+        )
+        dm_text = bot.sent_html[0][1]
+        code = re.search(r"<code>([A-Z0-9-]+)</code>", dm_text)
+        assert code is not None
+        self.assertNotIn(code.group(1), message.text_replies[0])
+
+    async def test_admin_allow_when_user_has_not_started_bot(self) -> None:
+        access = make_access()
+        bot = FakeBot()
+        message = FakeMessage()
+        await allow_command(
+            make_update(message),
+            make_context(bot=bot, access=access, args=["@alice_1"]),
+        )
+        self.assertEqual(
+            message.text_replies,
+            [ALLOW_NOT_STARTED_TEXT.format(username="alice_1")],
+        )
+        self.assertEqual(bot.sent_html, [])
+        self.assertFalse(access.has_pending("alice_1"))
+
+    async def test_admin_allow_when_user_only_seen_in_group(self) -> None:
+        access = make_access()
+        access.remember_user(200, "alice_1", private_chat=False)
+        bot = FakeBot()
+        message = FakeMessage()
+        await allow_command(
+            make_update(message),
+            make_context(bot=bot, access=access, args=["@alice_1"]),
+        )
+        self.assertEqual(
+            message.text_replies,
+            [ALLOW_NOT_STARTED_TEXT.format(username="alice_1")],
+        )
+        self.assertEqual(bot.sent_html, [])
+        self.assertFalse(access.has_pending("alice_1"))
+
+    async def test_admin_allow_when_dm_fails_cancels_pending_code(self) -> None:
+        access = make_access()
+        access.remember_user(200, "alice_1", private_chat=True)
+        bot = FakeBot()
+        bot.fail_send_to = 200
+        scheduler = FakeScheduler()
+        message = FakeMessage()
+        await allow_command(
+            make_update(message),
+            make_context(
+                bot=bot, access=access, args=["@alice_1"], scheduler=scheduler
+            ),
+        )
+        self.assertEqual(
+            message.text_replies,
+            [ALLOW_SEND_FAILED_TEXT.format(username="alice_1")],
+        )
+        self.assertFalse(access.has_pending("alice_1"))
+        self.assertEqual(scheduler.scheduled, [])
+        self.assertEqual(access.pending_deletions(), [])
+
+    async def test_allowed_user_redeems_code_from_dm(self) -> None:
+        access = make_access()
+        access.remember_user(200, "alice_1", private_chat=True)
+        bot = FakeBot()
+        context = make_context(bot=bot, access=access, args=["@alice_1"])
+        await allow_command(make_update(FakeMessage()), context)
+        dm_text = bot.sent_html[0][1]
+        code = re.search(r"<code>([A-Z0-9-]+)</code>", dm_text)
+        assert code is not None
+        redeem_message = FakeMessage(text=code.group(1))
+        await ai_chat(
+            make_update(redeem_message, user_id=200, username="alice_1"),
+            context,
+        )
+        self.assertEqual(
+            redeem_message.html_replies,
+            [ACCESS_GRANTED_TEXT.format(name="Sokha")],
+        )
+        self.assertTrue(access.is_allowed(200))
 
     async def test_non_admin_cannot_use_allow(self) -> None:
         access = make_access()
@@ -850,14 +1044,104 @@ class DeepSeekClientTests(unittest.IsolatedAsyncioTestCase):
                 await self.make_client().reply("Hi")
 
 
+class UserTrackingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_private_and_group_messages_record_username(self) -> None:
+        access = make_access()
+
+        class TrackingUpdate:
+            def __init__(
+                self,
+                username: str,
+                chat_type: str,
+                user_id: int = 200,
+            ) -> None:
+                self.effective_user = SimpleNamespace(id=user_id, username=username)
+                self.effective_message = SimpleNamespace(
+                    chat=SimpleNamespace(type=chat_type)
+                )
+
+        await track_user(
+            TrackingUpdate("alice_1", "private"), make_context(access=access)
+        )
+        self.assertEqual(access.find_private_user_id("alice_1"), 200)
+
+        await track_user(
+            TrackingUpdate("bob_1", "supergroup", user_id=300),
+            make_context(access=access),
+        )
+        self.assertIsNone(access.find_private_user_id("bob_1"))
+
+    async def test_users_without_username_are_ignored(self) -> None:
+        access = make_access()
+        update = SimpleNamespace(
+            effective_user=SimpleNamespace(id=200, username=None),
+            effective_message=SimpleNamespace(chat=SimpleNamespace(type="private")),
+        )
+        await track_user(update, make_context(access=access))  # type: ignore[arg-type]
+        self.assertIsNone(access.find_private_user_id(""))
+
+
+class DeletionSchedulerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scheduled_deletion_removes_message_and_record(self) -> None:
+        access = make_access()
+        bot = FakeBot()
+        access.add_deletion(chat_id=200, message_id=77, delete_at=1000.0)
+        scheduler = DeletionScheduler(bot, access)
+        scheduler.schedule(chat_id=200, message_id=77, delay=0.01)
+        await asyncio.sleep(0.08)
+        self.assertEqual(bot.deleted_messages, [(200, 77)])
+        self.assertEqual(access.pending_deletions(), [])
+
+    async def test_failed_deletion_still_clears_record(self) -> None:
+        access = make_access()
+
+        class FailingBot(FakeBot):
+            async def delete_message(self, chat_id: int, message_id: int) -> bool:
+                raise TelegramError("message to delete not found")
+
+        access.add_deletion(chat_id=200, message_id=78, delete_at=1000.0)
+        scheduler = DeletionScheduler(FailingBot(), access)
+        scheduler.schedule(chat_id=200, message_id=78, delay=0.01)
+        await asyncio.sleep(0.08)
+        self.assertEqual(access.pending_deletions(), [])
+
+    async def test_shutdown_cancels_tasks_and_keeps_record(self) -> None:
+        access = make_access()
+        bot = FakeBot()
+        access.add_deletion(chat_id=200, message_id=79, delete_at=1600.0)
+        scheduler = DeletionScheduler(bot, access)
+        scheduler.schedule(chat_id=200, message_id=79, delay=600.0)
+        await asyncio.sleep(0.01)
+        await scheduler.shutdown()
+        self.assertEqual(bot.deleted_messages, [])
+        self.assertEqual(len(access.pending_deletions()), 1)
+
+    async def test_restore_schedules_pending_deletions(self) -> None:
+        access = make_access()
+        access.add_deletion(chat_id=200, message_id=80, delete_at=1600.0)
+        access.add_deletion(chat_id=300, message_id=81, delete_at=900.0)
+        scheduler = FakeScheduler()
+        application = SimpleNamespace(
+            bot_data={"access": access, "deletion_scheduler": scheduler}
+        )
+        await restore_scheduled_deletions(application)  # type: ignore[arg-type]
+        self.assertEqual(
+            scheduler.scheduled, [(200, 80, 600.0), (300, 81, 0.0)]
+        )
+
+
 class ApplicationTests(unittest.TestCase):
     def test_build_application_registers_handlers_and_services(self) -> None:
         ai_client = FakeAI()
         access = make_access()
         application = build_application("123456:TEST", ai_client, access)
         self.assertEqual(len(application.handlers[0]), 8)
+        self.assertEqual(len(application.handlers[-1]), 1)
         self.assertIs(application.bot_data["ai_client"], ai_client)
         self.assertIs(application.bot_data["access"], access)
+        self.assertIsInstance(
+            application.bot_data["deletion_scheduler"], DeletionScheduler
+        )
 
 
 if __name__ == "__main__":

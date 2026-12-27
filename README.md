@@ -14,7 +14,7 @@ allowed by the admin can use it.
 | `/ping` | `Pong!` |
 | `/echo <text>` | Repeats `<text>` |
 | `/id` | Your Telegram user ID, username and access status |
-| `/allow <@username>` (admin only) | Generates a random one-time access ID valid for 10 minutes |
+| `/allow <@username>` (admin only) | Sends a random one-time access ID directly to that user's private chat; the code message is deleted after 10 minutes |
 | Plain text in a private chat | AI reply from DeepSeek (allowed users) |
 | Access ID in a private chat (not allowed yet) | Grants access if the ID is valid for the user's username |
 | `@botname <text>` in a group | AI reply from DeepSeek (allowed users) |
@@ -82,18 +82,30 @@ Open your bot in Telegram and send `/start`.
 ## Access control (private bot)
 
 1. The admin (configured by `ADMIN_USERNAME` or `ADMIN_ID`) has full access.
-2. In a private chat with the bot, the admin sends `/allow @username`.
-3. The bot generates a random access ID such as `ABCD-EFGH` that is
+2. The user opens the bot and sends `/start` once. The bot remembers their
+   Telegram username and user ID so it can message them (Telegram does not let
+   bots start a private chat with someone who has never opened the bot).
+3. In a private chat with the bot, the admin sends `/allow @username`.
+4. The bot generates a random access ID such as `ABCD-EFGH` and sends it
+   **directly to that user's private chat** with the bot. The admin only gets a
+   confirmation and never sees the code. The code is:
    - valid for **10 minutes**,
    - **one-time use only**,
    - tied to the Telegram username given in `/allow`.
-4. The user opens the bot, sends `/start`, then sends the access ID. If the
-   username matches, the ID is accepted and that user is permanently allowed.
-5. If the ID is invalid, expired or belongs to another username, access is
+5. The code message in the user's chat is **deleted automatically after 10
+   minutes**. Pending deletions are saved, so they still run if the bot is
+   restarted.
+6. The user sends the access ID back to the bot. If the username matches and
+   the ID has not expired or been used, that user is permanently allowed.
+7. If the ID is invalid, expired or belongs to another username, access is
    denied and the user cannot use the bot or the AI.
-6. Allowed users are saved in `data/access.json` (ignored by git). Delete that
-   file to reset access. Running `/allow` again for the same username replaces
-   any previous unused ID.
+8. If the user has not started the bot yet, or the bot cannot message them,
+   `/allow` tells the admin to ask the user to open the bot and send `/start`,
+   and no code is kept.
+
+Allowed users and pending IDs are saved in `data/access.json` (ignored by git).
+Delete that file to reset access. Running `/allow` again for the same username
+replaces any previous unused ID.
 
 Send any message in a private chat to get an AI reply. In a group, add the bot
 and mention it (`@your_bot_name`) or reply to one of its messages. Press
@@ -107,8 +119,8 @@ python -m unittest discover -v
 
 ## Project files
 
-- `bot.py` - bot code, commands, access checks and AI message handling
-- `access.py` - admin, allowed users and one-time access ID storage
+- `bot.py` - bot code, commands, access checks, message deletion and AI handling
+- `access.py` - admin, known users, allowed users and one-time access ID storage
 - `ai.py` - DeepSeek API client
 - `test_bot.py` - unit tests for handlers, access control, mentions and AI client
 - `requirements.txt` - dependencies

@@ -21,8 +21,17 @@ from bot import (
     ACCESS_INVALID_TEXT,
     ACCESS_REQUIRED_TEXT,
     ACCESS_WRONG_USER_TEXT,
+    AI_ADMIN_ACCOUNT_TEXT,
+    AI_ADMIN_ONLY_TEXT,
+    AI_ENABLED_TEXT,
     AI_ERROR_TEXT,
+    AI_INVALID_DAYS_TEXT,
+    AI_INVALID_USERNAME_TEXT,
+    AI_NOT_ALLOWED_TEXT,
     AI_NOT_CONFIGURED_TEXT,
+    AI_NOT_ENABLED_TEXT,
+    AI_PRIVATE_ONLY_TEXT,
+    AI_USAGE_TEXT,
     ALLOW_ADMIN_ACCOUNT_TEXT,
     ALLOW_ADMIN_ONLY_TEXT,
     ALLOW_ALREADY_TEXT,
@@ -39,6 +48,12 @@ from bot import (
     CODE_DM_PERMANENT_TEXT,
     CODE_DM_TEXT,
     ECHO_USAGE_TEXT,
+    NOAI_ADMIN_ACCOUNT_TEXT,
+    NOAI_ADMIN_ONLY_TEXT,
+    NOAI_DONE_TEXT,
+    NOAI_NOT_FOUND_TEXT,
+    NOAI_PRIVATE_ONLY_TEXT,
+    NOAI_USAGE_TEXT,
     REVOKE_ADMIN_ACCOUNT_TEXT,
     REVOKE_ADMIN_ONLY_TEXT,
     REVOKE_DONE_TEXT,
@@ -50,6 +65,7 @@ from bot import (
     USERS_HEADER_TEXT,
     DeletionScheduler,
     ai_chat,
+    ai_command,
     allow_command,
     build_application,
     build_code_dm_text,
@@ -59,6 +75,7 @@ from bot import (
     has_bot_mention,
     help_command,
     list_users_command,
+    noai_command,
     ping,
     restore_scheduled_deletions,
     revoke_command,
@@ -701,6 +718,106 @@ class AccessControlTests(unittest.TestCase):
             self.assertIsNone(access.revoke_username("nobody_here"))
 
 
+class AiPermissionAccessTests(unittest.TestCase):
+    def test_ai_permission_requires_access(self) -> None:
+        access = make_access()
+        self.assertFalse(access.has_ai_access(200, "alice_1"))
+        result = access.grant_ai_username(
+            "alice_1", days=30, granted_by=ADMIN_ID
+        )
+        self.assertEqual(result.status, "not_allowed")
+        self.assertFalse(access.is_ai_allowed(200))
+
+    def test_ai_permission_granted_to_allowed_user_and_expires(self) -> None:
+        clock = FakeClock(1000.0)
+        access = make_access(clock=clock)
+        allowed = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert allowed.access_id is not None
+        access.redeem(allowed.access_id.code, user_id=200, username="alice_1")
+        self.assertFalse(access.has_ai_access(200, "alice_1"))
+
+        result = access.grant_ai_username(
+            "@ALICE_1", days=3, granted_by=ADMIN_ID
+        )
+        self.assertEqual(result.status, "enabled")
+        self.assertEqual(result.username, "alice_1")
+        self.assertEqual(result.days, 3)
+        self.assertEqual(result.expires_at, 1000.0 + 3 * 86400.0)
+        self.assertTrue(access.is_ai_allowed(200))
+        self.assertTrue(access.has_ai_access(200, "alice_1"))
+        self.assertEqual(access.ai_expiry(200), 1000.0 + 3 * 86400.0)
+        self.assertEqual(
+            access.list_allowed()[0].ai_expires_at, 1000.0 + 3 * 86400.0
+        )
+
+        clock.now += 3 * 86400.0 - 1
+        self.assertTrue(access.has_ai_access(200, "alice_1"))
+        clock.now += 1
+        self.assertFalse(access.is_ai_allowed(200))
+        self.assertFalse(access.has_ai_access(200, "alice_1"))
+        self.assertTrue(access.is_allowed(200))
+        self.assertIsNone(access.list_allowed()[0].ai_expires_at)
+
+    def test_admin_always_has_ai_access(self) -> None:
+        access = make_access()
+        self.assertTrue(access.has_ai_access(ADMIN_ID, "sokha"))
+        self.assertFalse(access.has_ai_access(200, "alice_1"))
+
+    def test_grant_ai_rejects_admin_account_and_bad_input(self) -> None:
+        access = make_access(admin_username="asska_com")
+        self.assertEqual(
+            access.grant_ai_username(
+                "asska_com", days=5, granted_by=ADMIN_ID
+            ).status,
+            "admin_account",
+        )
+        with self.assertRaises(ValueError):
+            access.grant_ai_username("bad name", days=5, granted_by=ADMIN_ID)
+        for bad_days in (0, -1, MAX_ALLOW_DAYS + 1, True, 1.5):
+            with self.subTest(days=bad_days):
+                with self.assertRaises(ValueError):
+                    access.grant_ai_username(
+                        "alice_1",
+                        days=bad_days,  # type: ignore[arg-type]
+                        granted_by=ADMIN_ID,
+                    )
+
+    def test_revoke_ai_and_access_removes_ai_permission(self) -> None:
+        access = make_access()
+        allowed = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert allowed.access_id is not None
+        access.redeem(allowed.access_id.code, user_id=200, username="alice_1")
+        access.grant_ai_username("alice_1", days=5, granted_by=ADMIN_ID)
+        self.assertTrue(access.revoke_ai_username("@Alice_1"))
+        self.assertFalse(access.has_ai_access(200, "alice_1"))
+        self.assertTrue(access.is_allowed(200))
+        self.assertFalse(access.revoke_ai_username("alice_1"))
+
+        access.grant_ai_username("alice_1", days=5, granted_by=ADMIN_ID)
+        access.revoke_username("alice_1")
+        self.assertFalse(access.is_allowed(200))
+        self.assertFalse(access.is_ai_allowed(200))
+        self.assertFalse(access.revoke_ai_username("alice_1"))
+
+    def test_ai_permission_persists_to_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "access.json"
+            clock = FakeClock(1000.0)
+            access = make_access(clock=clock, path=path)
+            allowed = access.allow_username("alice_1", created_by=ADMIN_ID)
+            assert allowed.access_id is not None
+            access.redeem(allowed.access_id.code, user_id=200, username="alice_1")
+            access.grant_ai_username("alice_1", days=10, granted_by=ADMIN_ID)
+
+            reloaded = make_access(clock=clock, path=path)
+            self.assertTrue(reloaded.is_ai_allowed(200))
+            self.assertEqual(reloaded.ai_expiry(200), 1000.0 + 10 * 86400.0)
+            clock.now += 10 * 86400.0
+            expired = make_access(clock=clock, path=path)
+            self.assertFalse(expired.is_ai_allowed(200))
+            self.assertTrue(expired.is_allowed(200))
+
+
 class AccessHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_unauthorized_start_asks_for_access_id(self) -> None:
         message = FakeMessage()
@@ -735,6 +852,14 @@ class AccessHandlerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(access.is_allowed(200))
 
+        blocked = FakeMessage(text="Hello AI")
+        await ai_chat(
+            make_update(blocked, user_id=200, username="alice_1"), context
+        )
+        self.assertEqual(blocked.text_replies, [AI_NOT_ENABLED_TEXT])
+        self.assertEqual(ai_client.prompts, [])
+
+        access.grant_ai_username("alice_1", days=30, granted_by=ADMIN_ID)
         next_message = FakeMessage(text="Hello AI")
         await ai_chat(
             make_update(next_message, user_id=200, username="alice_1"), context
@@ -1003,6 +1128,7 @@ class AccessHandlerTests(unittest.IsolatedAsyncioTestCase):
             context,
         )
         self.assertTrue(access.is_allowed(200))
+        access.grant_ai_username("alice_1", days=5, granted_by=ADMIN_ID)
 
         chat = FakeMessage(text="Hello AI")
         await ai_chat(
@@ -1319,6 +1445,255 @@ class UserManagementHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/revoke", message.html_replies[0])
 
 
+class AiPermissionHandlerTests(unittest.IsolatedAsyncioTestCase):
+    def make_access_with_alice(self) -> AccessControl:
+        access = make_access()
+        result = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert result.access_id is not None
+        access.redeem(result.access_id.code, user_id=200, username="alice_1")
+        return access
+
+    async def test_admin_enables_ai_for_allowed_user(self) -> None:
+        access = self.make_access_with_alice()
+        message = FakeMessage()
+        await ai_command(
+            make_update(message),
+            make_context(access=access, args=["@alice_1", "30"]),
+        )
+        self.assertEqual(len(message.text_replies), 1)
+        reply = message.text_replies[0]
+        self.assertIn("AI enabled for @alice_1 for 30 days.", reply)
+        self.assertIn("Expires:", reply)
+        self.assertTrue(access.is_ai_allowed(200))
+        self.assertEqual(access.ai_expiry(200), 1000.0 + 30 * 86400.0)
+
+    async def test_ai_command_rejects_user_without_access(self) -> None:
+        message = FakeMessage()
+        await ai_command(
+            make_update(message),
+            make_context(args=["@bob_1", "5"]),
+        )
+        self.assertEqual(
+            message.text_replies,
+            [AI_NOT_ALLOWED_TEXT.format(username="bob_1")],
+        )
+
+    async def test_ai_command_validates_usage_and_days(self) -> None:
+        access = self.make_access_with_alice()
+        for args in ([], ["@alice_1"], ["@alice_1", "5", "extra"]):
+            with self.subTest(args=args):
+                message = FakeMessage()
+                await ai_command(
+                    make_update(message), make_context(access=access, args=args)
+                )
+                self.assertEqual(message.text_replies, [AI_USAGE_TEXT])
+        for bad_days in ("0", "-3", "abc", "1.5", str(MAX_ALLOW_DAYS + 1)):
+            with self.subTest(days=bad_days):
+                message = FakeMessage()
+                await ai_command(
+                    make_update(message),
+                    make_context(access=access, args=["@alice_1", bad_days]),
+                )
+                self.assertEqual(
+                    message.text_replies,
+                    [AI_INVALID_DAYS_TEXT.format(max_days=MAX_ALLOW_DAYS)],
+                )
+        self.assertFalse(access.is_ai_allowed(200))
+
+    async def test_ai_command_rejects_invalid_username(self) -> None:
+        message = FakeMessage()
+        await ai_command(
+            make_update(message), make_context(args=["bad name", "5"])
+        )
+        self.assertEqual(message.text_replies, [AI_INVALID_USERNAME_TEXT])
+
+    async def test_ai_command_is_admin_and_private_only(self) -> None:
+        access = self.make_access_with_alice()
+        non_admin = FakeMessage()
+        await ai_command(
+            make_update(non_admin, user_id=200, username="alice_1"),
+            make_context(access=access, args=["@alice_1", "5"]),
+        )
+        self.assertEqual(non_admin.text_replies, [AI_ADMIN_ONLY_TEXT])
+        self.assertFalse(access.is_ai_allowed(200))
+
+        group_admin = FakeMessage(chat_type="group")
+        await ai_command(
+            make_update(group_admin),
+            make_context(access=access, args=["@alice_1", "5"]),
+        )
+        self.assertEqual(group_admin.text_replies, [AI_PRIVATE_ONLY_TEXT])
+
+    async def test_ai_command_on_admin_account(self) -> None:
+        access = make_access(admin_username="asska_com")
+        message = FakeMessage()
+        await ai_command(
+            make_update(message, username="asska_com"),
+            make_context(access=access, args=["@ASSKA_COM", "5"]),
+        )
+        self.assertEqual(message.text_replies, [AI_ADMIN_ACCOUNT_TEXT])
+
+    async def test_noai_command_removes_ai_but_keeps_access(self) -> None:
+        access = self.make_access_with_alice()
+        access.grant_ai_username("alice_1", days=10, granted_by=ADMIN_ID)
+        message = FakeMessage()
+        await noai_command(
+            make_update(message),
+            make_context(access=access, args=["@alice_1"]),
+        )
+        self.assertEqual(
+            message.text_replies,
+            [NOAI_DONE_TEXT.format(username="alice_1")],
+        )
+        self.assertFalse(access.is_ai_allowed(200))
+        self.assertTrue(access.is_allowed(200))
+
+    async def test_noai_command_errors(self) -> None:
+        access = make_access(admin_username="asska_com")
+        not_found = FakeMessage()
+        await noai_command(
+            make_update(not_found),
+            make_context(access=access, args=["@ghost_user"]),
+        )
+        self.assertEqual(
+            not_found.text_replies,
+            [NOAI_NOT_FOUND_TEXT.format(username="ghost_user")],
+        )
+
+        admin_account = FakeMessage()
+        await noai_command(
+            make_update(admin_account, username="asska_com"),
+            make_context(access=access, args=["@asska_com"]),
+        )
+        self.assertEqual(admin_account.text_replies, [NOAI_ADMIN_ACCOUNT_TEXT])
+
+        usage = FakeMessage()
+        await noai_command(
+            make_update(usage), make_context(access=access, args=[])
+        )
+        self.assertEqual(usage.text_replies, [NOAI_USAGE_TEXT])
+
+    async def test_noai_command_is_admin_and_private_only(self) -> None:
+        access = self.make_access_with_alice()
+        non_admin = FakeMessage()
+        await noai_command(
+            make_update(non_admin, user_id=200, username="alice_1"),
+            make_context(access=access, args=["@alice_1"]),
+        )
+        self.assertEqual(non_admin.text_replies, [NOAI_ADMIN_ONLY_TEXT])
+
+        group_admin = FakeMessage(chat_type="group")
+        await noai_command(
+            make_update(group_admin),
+            make_context(access=access, args=["@alice_1"]),
+        )
+        self.assertEqual(group_admin.text_replies, [NOAI_PRIVATE_ONLY_TEXT])
+
+    async def test_allowed_user_without_ai_is_told_ai_disabled(self) -> None:
+        access = self.make_access_with_alice()
+        ai_client = FakeAI()
+        message = FakeMessage(text="Hello AI")
+        await ai_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(ai_client=ai_client, access=access),
+        )
+        self.assertEqual(message.text_replies, [AI_NOT_ENABLED_TEXT])
+        self.assertEqual(ai_client.prompts, [])
+
+    async def test_allowed_user_without_ai_in_group(self) -> None:
+        access = self.make_access_with_alice()
+        ai_client = FakeAI()
+        plain = FakeMessage(text="hello everyone", chat_type="group")
+        await ai_chat(
+            make_update(plain, user_id=200, username="alice_1"),
+            make_context(ai_client=ai_client, access=access),
+        )
+        self.assertEqual(plain.text_replies, [])
+
+        mention = FakeMessage(
+            text="@store2234_bot hello", chat_type="group"
+        )
+        await ai_chat(
+            make_update(mention, user_id=200, username="alice_1"),
+            make_context(ai_client=ai_client, access=access),
+        )
+        self.assertEqual(mention.text_replies, [AI_NOT_ENABLED_TEXT])
+        self.assertEqual(ai_client.prompts, [])
+
+    async def test_ai_permission_expiry_keeps_basic_commands(self) -> None:
+        clock = FakeClock(1000.0)
+        access = make_access(clock=clock)
+        result = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert result.access_id is not None
+        access.redeem(result.access_id.code, user_id=200, username="alice_1")
+        access.grant_ai_username("alice_1", days=2, granted_by=ADMIN_ID)
+        ai_client = FakeAI(reply_text="Hi")
+        context = make_context(ai_client=ai_client, access=access)
+
+        working = FakeMessage(text="Hello AI")
+        await ai_chat(
+            make_update(working, user_id=200, username="alice_1"), context
+        )
+        self.assertEqual(working.text_replies, ["Hi"])
+
+        clock.now += 2 * 86400.0
+        expired = FakeMessage(text="Hello AI")
+        await ai_chat(
+            make_update(expired, user_id=200, username="alice_1"), context
+        )
+        self.assertEqual(expired.text_replies, [AI_NOT_ENABLED_TEXT])
+        self.assertEqual(ai_client.prompts, ["Hello AI"])
+
+        ping_message = FakeMessage()
+        await ping(
+            make_update(ping_message, user_id=200, username="alice_1"), context
+        )
+        self.assertEqual(ping_message.text_replies, ["Pong!"])
+
+        start_message = FakeMessage()
+        await start(
+            make_update(start_message, user_id=200, username="alice_1"), context
+        )
+        self.assertEqual(len(start_message.html_replies), 1)
+        self.assertIn("Hello, Sokha!", start_message.html_replies[0])
+
+    async def test_users_list_shows_ai_status(self) -> None:
+        access = self.make_access_with_alice()
+        message = FakeMessage()
+        await list_users_command(
+            make_update(message), make_context(access=access)
+        )
+        self.assertIn("AI not enabled", message.text_replies[0])
+
+        access.grant_ai_username("alice_1", days=7, granted_by=ADMIN_ID)
+        granted = FakeMessage()
+        await list_users_command(
+            make_update(granted), make_context(access=access)
+        )
+        self.assertIn("AI expires", granted.text_replies[0])
+
+    async def test_id_shows_ai_status(self) -> None:
+        access = self.make_access_with_alice()
+        alice_message = FakeMessage()
+        await show_id(
+            make_update(alice_message, user_id=200, username="alice_1"),
+            make_context(access=access),
+        )
+        self.assertIn("AI: not enabled", alice_message.text_replies[0])
+
+        access.grant_ai_username("alice_1", days=7, granted_by=ADMIN_ID)
+        granted_message = FakeMessage()
+        await show_id(
+            make_update(granted_message, user_id=200, username="alice_1"),
+            make_context(access=access),
+        )
+        self.assertIn("AI: enabled until", granted_message.text_replies[0])
+
+        admin_message = FakeMessage()
+        await show_id(make_update(admin_message), make_context(access=access))
+        self.assertIn("AI: enabled (admin)", admin_message.text_replies[0])
+
+
 class SplitMessageTests(unittest.TestCase):
     def test_short_text_is_returned_unchanged(self) -> None:
         self.assertEqual(split_message("  hello  "), ["hello"])
@@ -1534,7 +1909,7 @@ class ApplicationTests(unittest.TestCase):
         ai_client = FakeAI()
         access = make_access()
         application = build_application("123456:TEST", ai_client, access)
-        self.assertEqual(len(application.handlers[0]), 10)
+        self.assertEqual(len(application.handlers[0]), 12)
         self.assertEqual(len(application.handlers[-1]), 1)
         self.assertIs(application.bot_data["ai_client"], ai_client)
         self.assertIs(application.bot_data["access"], access)

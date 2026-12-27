@@ -28,6 +28,7 @@ from access import (
     MAX_ALLOW_DAYS,
     AccessControl,
     AllowedUser,
+    AiGrantResult,
     RedeemResult,
     normalize_username,
 )
@@ -41,9 +42,9 @@ MESSAGE_CHUNK_SIZE = 4000
 
 WELCOME_TEXT = (
     "Hello, {name}! 👋\n\n"
-    "I'm an AI assistant bot. Send me any message and I'll reply.\n"
-    "In groups, mention me (@{username}) or reply to one of my messages.\n"
-    "Use /help to see all commands."
+    "I'm an AI assistant bot. Use /help to see all commands.\n"
+    "When AI is enabled for your account, send me any message and I'll reply.\n"
+    "In groups, mention me (@{username}) or reply to one of my messages."
 )
 HELP_TEXT = (
     "<b>Available commands</b>\n"
@@ -52,14 +53,16 @@ HELP_TEXT = (
     "/ping - Check whether the bot is alive\n"
     "/echo &lt;text&gt; - Repeat the text you send\n"
     "/id - Show your Telegram user ID\n\n"
-    "Send me any text message to chat with AI. "
-    "In groups, mention me (@{username}) or reply to my message."
+    "Send me any text message to chat with AI once the admin enables AI "
+    "for your account. In groups, mention me (@{username}) or reply to my message."
 )
 ADMIN_HELP_TEXT = (
     "\n\n<b>Admin only</b>\n"
     "/allow &lt;@username&gt; [days] - Send a one-time access ID to that user "
     "in their private chat (valid for {minutes} minutes). "
     "Optionally add a number of days for temporary access\n"
+    "/ai &lt;@username&gt; &lt;days&gt; - Enable AI replies for a user who has access\n"
+    "/noai &lt;@username&gt; - Remove a user's AI replies\n"
     "/users - List users who have access\n"
     "/revoke &lt;@username&gt; - Remove a user's access"
 )
@@ -70,6 +73,36 @@ AI_NOT_CONFIGURED_TEXT = (
 AI_ERROR_TEXT = (
     "Sorry, I couldn't get an answer from the AI service right now. "
     "Please try again in a moment."
+)
+AI_NOT_ENABLED_TEXT = (
+    "🔒 AI is not enabled for your account.\n"
+    "Ask the admin to enable AI for your username."
+)
+AI_USAGE_TEXT = "Usage: /ai @username <days>\nExample: /ai @alice 30"
+AI_INVALID_USERNAME_TEXT = (
+    "That doesn't look like a valid Telegram username.\n" + AI_USAGE_TEXT
+)
+AI_INVALID_DAYS_TEXT = (
+    "Days must be a whole number between 1 and {max_days}.\n" + AI_USAGE_TEXT
+)
+AI_ADMIN_ONLY_TEXT = "⛔ Only the admin can use /ai."
+AI_PRIVATE_ONLY_TEXT = "Please use /ai in a private chat with me."
+AI_NOT_ALLOWED_TEXT = (
+    "@{username} doesn't have access yet.\n"
+    "Use /allow @{username} first, then enable AI again."
+)
+AI_ADMIN_ACCOUNT_TEXT = "You are the admin and already have full AI access."
+AI_ENABLED_TEXT = (
+    "✅ AI enabled for @{username} for {days} days.\n"
+    "Expires: {expires}"
+)
+NOAI_USAGE_TEXT = "Usage: /noai @username\nExample: /noai @alice"
+NOAI_ADMIN_ONLY_TEXT = "⛔ Only the admin can use /noai."
+NOAI_PRIVATE_ONLY_TEXT = "Please use /noai in a private chat with me."
+NOAI_ADMIN_ACCOUNT_TEXT = "You can't remove AI access from the admin."
+NOAI_NOT_FOUND_TEXT = "@{username} doesn't have AI enabled."
+NOAI_DONE_TEXT = (
+    "✅ AI disabled for @{username}. They keep access to basic commands."
 )
 ACCESS_REQUIRED_TEXT = (
     "🔒 This bot is private.\n\n"
@@ -364,15 +397,27 @@ async def show_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     access = get_access(context)
     if access.is_admin(user.id, user.username):
         status = "admin"
+        ai_status = "enabled (admin)"
     elif access.is_allowed(user.id):
         status = "allowed"
+        ai_expiry = access.ai_expiry(user.id)
+        if access.is_ai_allowed(user.id):
+            ai_status = (
+                f"enabled until {_format_time(ai_expiry)}"
+                if ai_expiry is not None
+                else "enabled"
+            )
+        else:
+            ai_status = "not enabled"
     else:
         status = "not allowed"
+        ai_status = "not enabled"
     username = f"@{user.username}" if user.username else "not set"
     await message.reply_text(
         f"Your Telegram ID: {user.id}\n"
         f"Username: {username}\n"
-        f"Status: {status}"
+        f"Status: {status}\n"
+        f"AI: {ai_status}"
     )
 
 
@@ -466,6 +511,12 @@ def _format_time(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
 
 
+def _ai_status_label(user: AllowedUser) -> str:
+    if user.ai_expires_at is None:
+        return "AI not enabled"
+    return f"AI expires {_format_time(user.ai_expires_at)}"
+
+
 def format_allowed_users(users: list[AllowedUser], limit: int = 50) -> str:
     if not users:
         return USERS_EMPTY_TEXT
@@ -476,13 +527,105 @@ def format_allowed_users(users: list[AllowedUser], limit: int = 50) -> str:
         if user.allowed_at is not None:
             details.append(f"since {_format_time(user.allowed_at)}")
         if user.expires_at is not None:
-            details.append(f"expires {_format_time(user.expires_at)}")
-        if details:
-            line += f" — {', '.join(details)}"
+            details.append(f"access expires {_format_time(user.expires_at)}")
+        else:
+            details.append("access permanent")
+        details.append(_ai_status_label(user))
+        line += f" — {', '.join(details)}"
         lines.append(line)
     if len(users) > limit:
         lines.append(USERS_MORE_TEXT.format(count=len(users) - limit))
     return "\n".join(lines)
+
+
+async def ai_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+    access = get_access(context)
+    if not access.is_admin(user.id, user.username):
+        if message.chat.type == "private":
+            await message.reply_text(AI_ADMIN_ONLY_TEXT)
+        return
+    if message.chat.type != "private":
+        await message.reply_text(AI_PRIVATE_ONLY_TEXT)
+        return
+    args = context.args or []
+    if len(args) != 2:
+        await message.reply_text(AI_USAGE_TEXT)
+        return
+    try:
+        days = int(args[1])
+    except ValueError:
+        days = None
+    if days is None or not 1 <= days <= MAX_ALLOW_DAYS:
+        await message.reply_text(
+            AI_INVALID_DAYS_TEXT.format(max_days=MAX_ALLOW_DAYS)
+        )
+        return
+    try:
+        result: AiGrantResult = access.grant_ai_username(
+            args[0], days=days, granted_by=user.id
+        )
+    except ValueError:
+        await message.reply_text(AI_INVALID_USERNAME_TEXT)
+        return
+    if result.status == "admin_account":
+        await message.reply_text(AI_ADMIN_ACCOUNT_TEXT)
+        return
+    safe_username = html.escape(result.username, quote=False)
+    if result.status == "not_allowed":
+        await message.reply_text(
+            AI_NOT_ALLOWED_TEXT.format(username=safe_username)
+        )
+        return
+    if result.expires_at is None:
+        return
+    logger.info(
+        "AI enabled for @%s for %s days", result.username, result.days
+    )
+    await message.reply_text(
+        AI_ENABLED_TEXT.format(
+            username=safe_username,
+            days=result.days,
+            expires=_format_time(result.expires_at),
+        )
+    )
+
+
+async def noai_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+    access = get_access(context)
+    if not access.is_admin(user.id, user.username):
+        if message.chat.type == "private":
+            await message.reply_text(NOAI_ADMIN_ONLY_TEXT)
+        return
+    if message.chat.type != "private":
+        await message.reply_text(NOAI_PRIVATE_ONLY_TEXT)
+        return
+    args = context.args or []
+    if len(args) != 1:
+        await message.reply_text(NOAI_USAGE_TEXT)
+        return
+    target = normalize_username(args[0])
+    if access.admin_username and target == access.admin_username:
+        await message.reply_text(NOAI_ADMIN_ACCOUNT_TEXT)
+        return
+    if not access.revoke_ai_username(target):
+        await message.reply_text(
+            NOAI_NOT_FOUND_TEXT.format(
+                username=html.escape(target, quote=False)
+            )
+        )
+        return
+    logger.info("AI disabled for @%s", target)
+    await message.reply_text(
+        NOAI_DONE_TEXT.format(username=html.escape(target, quote=False))
+    )
 
 
 async def list_users_command(
@@ -631,6 +774,10 @@ async def ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         ):
             return
 
+    if not access.has_ai_access(user.id, user.username):
+        await message.reply_text(AI_NOT_ENABLED_TEXT)
+        return
+
     ai_client = context.bot_data.get("ai_client")
     if ai_client is None:
         await message.reply_text(AI_NOT_CONFIGURED_TEXT)
@@ -711,6 +858,8 @@ def build_application(
     application.add_handler(CommandHandler("echo", echo))
     application.add_handler(CommandHandler("id", show_id))
     application.add_handler(CommandHandler("allow", allow_command))
+    application.add_handler(CommandHandler("ai", ai_command))
+    application.add_handler(CommandHandler("noai", noai_command))
     application.add_handler(CommandHandler("users", list_users_command))
     application.add_handler(CommandHandler("revoke", revoke_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ai_chat))

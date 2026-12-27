@@ -14,13 +14,16 @@ allowed by the admin can use it.
 | `/ping` | `Pong!` |
 | `/echo <text>` | Repeats `<text>` |
 | `/id` | Your Telegram user ID, username and access status |
-| `/allow <@username> [days]` (admin only) | Sends a random one-time access ID directly to that user's private chat; the code message is deleted after 10 minutes. Without `days` access is permanent; with `days` access expires after that many days |
-| `/users` (admin only) | Lists users who currently have access |
-| `/revoke <@username>` (admin only) | Removes a user's access |
-| Plain text in a private chat | AI reply from DeepSeek (allowed users) |
+| `/allow <@username> [days]` (admin only) | Sends a random one-time access ID directly to that user's private chat; the code message is deleted after 10 minutes. Without `days` access is permanent; with `days` access expires after that many days. Access allows basic bot commands only |
+| `/ai <@username> <days>` (admin only) | Enables AI replies for an already-allowed user for that many days |
+| `/noai <@username>` (admin only) | Removes a user's AI replies (they keep basic commands) |
+| `/users` (admin only) | Lists users who currently have access, with access and AI expiry |
+| `/revoke <@username>` (admin only) | Removes a user's access (and their AI permission) |
+| Plain text in a private chat | AI reply from DeepSeek (allowed users with AI enabled) |
 | Access ID in a private chat (not allowed yet) | Grants access if the ID is valid for the user's username |
-| `@botname <text>` in a group | AI reply from DeepSeek (allowed users) |
-| Reply to one of the bot's messages in a group | AI reply from DeepSeek (allowed users) |
+| Plain text in a private chat (allowed, AI not enabled) | Tells the user AI is not enabled for their account |
+| `@botname <text>` in a group | AI reply from DeepSeek (allowed users with AI enabled) |
+| Reply to one of the bot's messages in a group | AI reply from DeepSeek (allowed users with AI enabled) |
 | Other group messages / unauthorized group users | Ignored |
 | Unknown `/command` in a private chat | Hint to use `/help` |
 
@@ -112,6 +115,23 @@ Open your bot in Telegram and send `/start`.
    `/allow` tells the admin to ask the user to open the bot and send `/start`,
    and no code is kept.
 
+### AI permission (separate from access)
+
+Access and AI replies are two separate permissions:
+
+- `/allow` only lets the user use basic bot commands (`/start`, `/help`,
+  `/ping`, `/echo`, `/id`, and receiving access codes).
+- AI replies are **off by default** for allowed users. The admin must enable
+  them in a private chat with `/ai @username <days>` (for example
+  `/ai @alice 30`). Days must be a whole number from 1 to 3650.
+- The user must already have access with `/allow` before AI can be enabled.
+- When the AI days run out, AI replies stop (the user is told to ask the admin)
+  but the user keeps basic bot commands.
+- `/noai @username` removes AI permission immediately; the user keeps basic
+  commands.
+- The admin always has AI replies without any limits.
+- Revoking access with `/revoke` also removes AI permission.
+
 Allowed users and pending IDs are saved in `data/access.json` (ignored by git).
 Delete that file to reset access. Running `/allow` again for the same username
 replaces any previous unused ID.
@@ -121,11 +141,13 @@ replaces any previous unused ID.
 The admin can manage access in a private chat with the bot:
 
 - `/users` lists every user who currently has access (username, Telegram ID,
-  the date they were allowed and, for temporary access, when it expires).
-  Expired users are removed from the list automatically.
-- `/revoke @username` removes that user's access immediately. They can no longer
-  use the AI or commands until they are allowed again with a new access ID.
-  The admin account itself can't be revoked.
+  when they were allowed, when access expires and when AI expires or if AI is
+  not enabled). Expired users are removed from the list automatically.
+- `/revoke @username` removes that user's access (and AI permission) immediately.
+  They can no longer use the bot until they are allowed again with a new access
+  ID. The admin account itself can't be revoked.
+- `/ai @username <days>` enables AI replies for an allowed user.
+- `/noai @username` disables AI replies for a user.
 
 Send any message in a private chat to get an AI reply. In a group, add the bot
 and mention it (`@your_bot_name`) or reply to one of its messages. Press

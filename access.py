@@ -28,6 +28,7 @@ _NON_CODE_RE = re.compile(r"[^A-Z0-9]")
 
 AllowStatus = Literal["created", "already_allowed", "admin_account"]
 RedeemStatus = Literal["ok", "invalid", "expired", "wrong_user"]
+AiGrantStatus = Literal["enabled", "not_allowed", "admin_account"]
 
 
 def normalize_username(value: str) -> str:
@@ -80,6 +81,15 @@ class AllowedUser:
     username: str
     allowed_at: float | None = None
     expires_at: float | None = None
+    ai_expires_at: float | None = None
+
+
+@dataclass(frozen=True)
+class AiGrantResult:
+    status: AiGrantStatus
+    username: str
+    days: int | None = None
+    expires_at: float | None = None
 
 
 def _clean_entries(value: object) -> dict[str, dict[str, object]]:
@@ -115,6 +125,7 @@ class AccessControl:
         self._allowed = stored[2]
         self._pending = stored[3]
         self._deletions = stored[4]
+        self._ai_allowed = stored[5]
         self._admin_id = admin_id if admin_id is not None else stored_admin
         if self._admin_id is not None and stored_admin != self._admin_id:
             self._save()
@@ -176,6 +187,92 @@ class AccessControl:
 
     def has_access(self, user_id: int, username: str | None) -> bool:
         return self.is_admin(user_id, username) or self.is_allowed(user_id)
+
+    def is_ai_allowed(self, user_id: int) -> bool:
+        if not self.is_allowed(user_id):
+            return False
+        entry = self._ai_allowed.get(str(user_id))
+        if entry is None:
+            return False
+        expires_at = entry.get("expires_at")
+        if isinstance(expires_at, (int, float)) and expires_at <= self._clock():
+            return False
+        return True
+
+    def has_ai_access(self, user_id: int, username: str | None) -> bool:
+        return self.is_admin(user_id, username) or self.is_ai_allowed(user_id)
+
+    def ai_expiry(self, user_id: int) -> float | None:
+        entry = self._ai_allowed.get(str(user_id))
+        if entry is None:
+            return None
+        expires_at = entry.get("expires_at")
+        return float(expires_at) if isinstance(expires_at, (int, float)) else None
+
+    def grant_ai_username(
+        self, target_username: str, *, days: int, granted_by: int
+    ) -> AiGrantResult:
+        username = normalize_username(target_username)
+        if not _USERNAME_RE.fullmatch(username):
+            raise ValueError("Invalid Telegram username")
+        if (
+            isinstance(days, bool)
+            or not isinstance(days, int)
+            or not 1 <= days <= MAX_ALLOW_DAYS
+        ):
+            raise ValueError("Invalid number of days")
+
+        now = self._clock()
+        if self._purge_expired(now):
+            self._save()
+
+        if self._admin_username and username == self._admin_username:
+            return AiGrantResult(status="admin_account", username=username)
+
+        target_id: int | None = None
+        for key, entry in self._allowed.items():
+            if normalize_username(str(entry.get("username", ""))) != username:
+                continue
+            try:
+                target_id = int(key)
+            except ValueError:
+                continue
+            break
+
+        if target_id is None:
+            return AiGrantResult(status="not_allowed", username=username)
+        if self._admin_id is not None and target_id == self._admin_id:
+            return AiGrantResult(status="admin_account", username=username)
+
+        expires_at = now + days * SECONDS_PER_DAY
+        self._ai_allowed[str(target_id)] = {
+            "username": username,
+            "enabled_at": now,
+            "expires_at": expires_at,
+            "days": days,
+            "granted_by": granted_by,
+        }
+        self._save()
+        return AiGrantResult(
+            status="enabled",
+            username=username,
+            days=days,
+            expires_at=expires_at,
+        )
+
+    def revoke_ai_username(self, target_username: str) -> bool:
+        target = normalize_username(target_username)
+        if not target:
+            return False
+        removed = False
+        for key, entry in list(self._ai_allowed.items()):
+            if normalize_username(str(entry.get("username", ""))) != target:
+                continue
+            self._ai_allowed.pop(key, None)
+            removed = True
+        if removed:
+            self._save()
+        return removed
 
     def remember_user(
         self, user_id: int, username: str, *, private_chat: bool
@@ -246,6 +343,7 @@ class AccessControl:
                         if isinstance(expires_at, (int, float))
                         else None
                     ),
+                    ai_expires_at=self.ai_expiry(user_id),
                 )
             )
         users.sort(key=lambda user: user.username)
@@ -280,6 +378,7 @@ class AccessControl:
                 ),
             )
             self._allowed.pop(key, None)
+            self._ai_allowed.pop(key, None)
         if removed is not None:
             self._save()
         return removed
@@ -432,12 +531,19 @@ class AccessControl:
             if isinstance(expires_at, (int, float)) and expires_at <= now:
                 self._allowed.pop(key, None)
                 changed = True
+        for key, entry in list(self._ai_allowed.items()):
+            expires_at = entry.get("expires_at")
+            expired = isinstance(expires_at, (int, float)) and expires_at <= now
+            if expired or key not in self._allowed:
+                self._ai_allowed.pop(key, None)
+                changed = True
         return changed
 
     def _load(
         self,
     ) -> tuple[
         int | None,
+        dict[str, dict[str, object]],
         dict[str, dict[str, object]],
         dict[str, dict[str, object]],
         dict[str, dict[str, object]],
@@ -449,7 +555,8 @@ class AccessControl:
             dict[str, dict[str, object]],
             dict[str, dict[str, object]],
             dict[str, dict[str, object]],
-        ] = (None, {}, {}, {}, {})
+            dict[str, dict[str, object]],
+        ] = (None, {}, {}, {}, {}, {})
         if self.path is None or not self.path.exists():
             return empty
         try:
@@ -466,6 +573,7 @@ class AccessControl:
             _clean_entries(raw.get("allowed")),
             _clean_entries(raw.get("pending")),
             _clean_entries(raw.get("deletions")),
+            _clean_entries(raw.get("ai_allowed")),
         )
 
     def _save(self) -> None:
@@ -475,6 +583,7 @@ class AccessControl:
             "admin_id": self._admin_id,
             "users": self._users,
             "allowed": self._allowed,
+            "ai_allowed": self._ai_allowed,
             "pending": self._pending,
             "deletions": self._deletions,
         }

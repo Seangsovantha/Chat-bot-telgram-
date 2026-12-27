@@ -14,7 +14,7 @@ allowed by the admin can use it.
 | `/ping` | `Pong!` |
 | `/echo <text>` | Repeats `<text>` |
 | `/id` | Your Telegram user ID, username and access status |
-| `/allow <@username>` (admin only) | Sends a random one-time access ID directly to that user's private chat; the code message is deleted after 10 minutes |
+| `/allow <@username> [days]` (admin only) | Sends a random one-time access ID directly to that user's private chat; the code message is deleted after 10 minutes. Without `days` access is permanent; with `days` access expires after that many days |
 | `/users` (admin only) | Lists users who currently have access |
 | `/revoke <@username>` (admin only) | Removes a user's access |
 | Plain text in a private chat | AI reply from DeepSeek (allowed users) |
@@ -87,7 +87,10 @@ Open your bot in Telegram and send `/start`.
 2. The user opens the bot and sends `/start` once. The bot remembers their
    Telegram username and user ID so it can message them (Telegram does not let
    bots start a private chat with someone who has never opened the bot).
-3. In a private chat with the bot, the admin sends `/allow @username`.
+3. In a private chat with the bot, the admin sends `/allow @username` for
+   permanent access, or `/allow @username <days>` for temporary access that
+   expires after that many days (1 to 3650). Examples: `/allow @alice`,
+   `/allow @alice 30`.
 4. The bot generates a random access ID such as `ABCD-EFGH` and sends it
    **directly to that user's private chat** with the bot. The admin only gets a
    confirmation and never sees the code. The code is:
@@ -98,10 +101,14 @@ Open your bot in Telegram and send `/start`.
    minutes**. Pending deletions are saved, so they still run if the bot is
    restarted.
 6. The user sends the access ID back to the bot. If the username matches and
-   the ID has not expired or been used, that user is permanently allowed.
+   the ID has not expired or been used, that user is allowed. Without `days`
+   access never expires; with `<days>` access expires that many days after the
+   user sends the code.
 7. If the ID is invalid, expired or belongs to another username, access is
    denied and the user cannot use the bot or the AI.
-8. If the user has not started the bot yet, or the bot cannot message them,
+8. When temporary access expires, the user can no longer use the AI or any bot
+   commands. They must be allowed again by the admin with a new access ID.
+9. If the user has not started the bot yet, or the bot cannot message them,
    `/allow` tells the admin to ask the user to open the bot and send `/start`,
    and no code is kept.
 
@@ -113,8 +120,9 @@ replaces any previous unused ID.
 
 The admin can manage access in a private chat with the bot:
 
-- `/users` lists every user who currently has access (username, Telegram ID and
-  the date they were allowed).
+- `/users` lists every user who currently has access (username, Telegram ID,
+  the date they were allowed and, for temporary access, when it expires).
+  Expired users are removed from the list automatically.
 - `/revoke @username` removes that user's access immediately. They can no longer
   use the AI or commands until they are allowed again with a new access ID.
   The admin account itself can't be revoked.

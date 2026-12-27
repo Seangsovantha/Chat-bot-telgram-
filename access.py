@@ -20,6 +20,8 @@ DEFAULT_ACCESS_FILE = Path(__file__).resolve().with_name("data") / "access.json"
 ACCESS_ID_TTL_SECONDS = 600.0
 ACCESS_ID_LENGTH = 8
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+MAX_ALLOW_DAYS = 3650
+SECONDS_PER_DAY = 86400.0
 
 _USERNAME_RE = re.compile(r"^(?=.*[A-Za-z])[A-Za-z0-9_]{5,32}$")
 _NON_CODE_RE = re.compile(r"[^A-Z0-9]")
@@ -45,6 +47,7 @@ class AccessId:
     code: str
     username: str
     expires_at: float
+    days: int | None = None
 
     @property
     def display_code(self) -> str:
@@ -76,6 +79,7 @@ class AllowedUser:
     user_id: int
     username: str
     allowed_at: float | None = None
+    expires_at: float | None = None
 
 
 def _clean_entries(value: object) -> dict[str, dict[str, object]]:
@@ -162,7 +166,13 @@ class AccessControl:
         return False
 
     def is_allowed(self, user_id: int) -> bool:
-        return str(user_id) in self._allowed
+        entry = self._allowed.get(str(user_id))
+        if entry is None:
+            return False
+        expires_at = entry.get("expires_at")
+        if isinstance(expires_at, (int, float)) and expires_at <= self._clock():
+            return False
+        return True
 
     def has_access(self, user_id: int, username: str | None) -> bool:
         return self.is_admin(user_id, username) or self.is_allowed(user_id)
@@ -212,6 +222,8 @@ class AccessControl:
         )
 
     def list_allowed(self) -> list[AllowedUser]:
+        if self._purge_expired(self._clock()):
+            self._save()
         users: list[AllowedUser] = []
         for key, entry in self._allowed.items():
             try:
@@ -219,6 +231,7 @@ class AccessControl:
             except ValueError:
                 continue
             allowed_at = entry.get("allowed_at")
+            expires_at = entry.get("expires_at")
             users.append(
                 AllowedUser(
                     user_id=user_id,
@@ -226,6 +239,11 @@ class AccessControl:
                     allowed_at=(
                         float(allowed_at)
                         if isinstance(allowed_at, (int, float))
+                        else None
+                    ),
+                    expires_at=(
+                        float(expires_at)
+                        if isinstance(expires_at, (int, float))
                         else None
                     ),
                 )
@@ -246,12 +264,18 @@ class AccessControl:
             except ValueError:
                 user_id = 0
             allowed_at = entry.get("allowed_at")
+            expires_at = entry.get("expires_at")
             removed = AllowedUser(
                 user_id=user_id,
                 username=target,
                 allowed_at=(
                     float(allowed_at)
                     if isinstance(allowed_at, (int, float))
+                    else None
+                ),
+                expires_at=(
+                    float(expires_at)
+                    if isinstance(expires_at, (int, float))
                     else None
                 ),
             )
@@ -296,10 +320,24 @@ class AccessControl:
                 )
         return jobs
 
-    def allow_username(self, target_username: str, *, created_by: int) -> AllowResult:
+    def allow_username(
+        self,
+        target_username: str,
+        *,
+        created_by: int,
+        days: int | None = None,
+    ) -> AllowResult:
         username = normalize_username(target_username)
         if not _USERNAME_RE.fullmatch(username):
             raise ValueError("Invalid Telegram username")
+        if days is not None and (
+            isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MAX_ALLOW_DAYS
+        ):
+            raise ValueError("Invalid number of days")
+
+        now = self._clock()
+        if self._purge_expired(now):
+            self._save()
 
         if self._admin_username and username == self._admin_username:
             return AllowResult(status="admin_account", username=username)
@@ -308,8 +346,6 @@ class AccessControl:
             if normalize_username(str(entry.get("username", ""))) == username:
                 return AllowResult(status="already_allowed", username=username)
 
-        now = self._clock()
-        self._purge_expired(now)
         self._pending = {
             code: entry
             for code, entry in self._pending.items()
@@ -322,12 +358,15 @@ class AccessControl:
             "created_at": now,
             "expires_at": expires_at,
             "created_by": created_by,
+            "days": days,
         }
         self._save()
         return AllowResult(
             status="created",
             username=username,
-            access_id=AccessId(code=code, username=username, expires_at=expires_at),
+            access_id=AccessId(
+                code=code, username=username, expires_at=expires_at, days=days
+            ),
         )
 
     def redeem(
@@ -350,10 +389,15 @@ class AccessControl:
             return RedeemResult(status="wrong_user", username=target_username or None)
 
         self._pending.pop(code, None)
-        self._allowed[str(user_id)] = {
+        days = entry.get("days")
+        entry_data: dict[str, object] = {
             "username": sender_username,
             "allowed_at": now,
         }
+        if isinstance(days, int) and not isinstance(days, bool) and days > 0:
+            entry_data["days"] = days
+            entry_data["expires_at"] = now + days * SECONDS_PER_DAY
+        self._allowed[str(user_id)] = entry_data
         self._save()
         return RedeemResult(status="ok", username=sender_username)
 
@@ -374,14 +418,21 @@ class AccessControl:
         return 0.0
 
     def _purge_expired(self, now: float) -> bool:
-        expired = [
+        changed = False
+        expired_codes = [
             code
             for code, entry in self._pending.items()
             if self._entry_expiry(entry) <= now
         ]
-        for code in expired:
+        for code in expired_codes:
             self._pending.pop(code, None)
-        return bool(expired)
+            changed = True
+        for key, entry in list(self._allowed.items()):
+            expires_at = entry.get("expires_at")
+            if isinstance(expires_at, (int, float)) and expires_at <= now:
+                self._allowed.pop(key, None)
+                changed = True
+        return changed
 
     def _load(
         self,

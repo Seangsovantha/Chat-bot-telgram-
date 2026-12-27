@@ -24,7 +24,13 @@ from telegram.ext import (
     filters,
 )
 
-from access import AccessControl, AllowedUser, RedeemResult, normalize_username
+from access import (
+    MAX_ALLOW_DAYS,
+    AccessControl,
+    AllowedUser,
+    RedeemResult,
+    normalize_username,
+)
 from ai import AIConfig, AIError, DeepSeekClient
 
 logger = logging.getLogger(__name__)
@@ -51,8 +57,9 @@ HELP_TEXT = (
 )
 ADMIN_HELP_TEXT = (
     "\n\n<b>Admin only</b>\n"
-    "/allow &lt;@username&gt; - Send a one-time access ID to that user "
-    "in their private chat (valid for {minutes} minutes)\n"
+    "/allow &lt;@username&gt; [days] - Send a one-time access ID to that user "
+    "in their private chat (valid for {minutes} minutes). "
+    "Optionally add a number of days for temporary access\n"
     "/users - List users who have access\n"
     "/revoke &lt;@username&gt; - Remove a user's access"
 )
@@ -85,9 +92,17 @@ ACCESS_GRANTED_TEXT = (
     "✅ Access granted, {name}! You can now use the bot.\n"
     "Send /help to see the commands."
 )
-ALLOW_USAGE_TEXT = "Usage: /allow @username\nExample: /allow @alice"
+ALLOW_USAGE_TEXT = (
+    "Usage: /allow @username [days]\n"
+    "Examples:\n"
+    "/allow @alice - permanent access\n"
+    "/allow @alice 30 - access for 30 days"
+)
 ALLOW_INVALID_USERNAME_TEXT = (
     "That doesn't look like a valid Telegram username.\n" + ALLOW_USAGE_TEXT
+)
+ALLOW_INVALID_DAYS_TEXT = (
+    "Days must be a whole number between 1 and {max_days}.\n" + ALLOW_USAGE_TEXT
 )
 ALLOW_ADMIN_ONLY_TEXT = "⛔ Only the admin can use /allow."
 ALLOW_PRIVATE_ONLY_TEXT = "Please use /allow in a private chat with me."
@@ -107,6 +122,8 @@ ALLOW_SENT_TEXT = (
     "One-time use only, valid for {minutes} minutes. "
     "The code message will be deleted after {minutes} minutes."
 )
+ALLOW_SENT_DAYS_TEXT = "\nAccess will last for {days} days, then it expires."
+ALLOW_SENT_PERMANENT_TEXT = "\nAccess will not expire."
 USERS_ADMIN_ONLY_TEXT = "⛔ Only the admin can use /users."
 USERS_EMPTY_TEXT = (
     "No users have access yet.\nUse /allow @username to allow someone."
@@ -123,8 +140,17 @@ CODE_DM_TEXT = (
     "🎟 The admin allowed you to use this bot.\n\n"
     "Your one-time access ID: <code>{code}</code>\n\n"
     "Send this ID to me in this chat within {minutes} minutes to activate access. "
-    "This message will be deleted after {minutes} minutes."
+    "This message will be deleted after {minutes} minutes.{validity}"
 )
+CODE_DM_DAYS_TEXT = "\n\nAccess will be valid for {days} days."
+CODE_DM_PERMANENT_TEXT = "\n\nAccess does not expire."
+
+
+def build_code_dm_text(display_code: str, minutes: int, days: int | None) -> str:
+    validity = (
+        CODE_DM_DAYS_TEXT.format(days=days) if days else CODE_DM_PERMANENT_TEXT
+    )
+    return CODE_DM_TEXT.format(code=display_code, minutes=minutes, validity=validity)
 
 
 def get_token() -> str:
@@ -364,11 +390,22 @@ async def allow_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await message.reply_text(ALLOW_PRIVATE_ONLY_TEXT)
         return
     args = context.args or []
-    if len(args) != 1:
+    if len(args) not in (1, 2):
         await message.reply_text(ALLOW_USAGE_TEXT)
         return
+    days: int | None = None
+    if len(args) == 2:
+        try:
+            days = int(args[1])
+        except ValueError:
+            days = None
+        if days is None or not 1 <= days <= MAX_ALLOW_DAYS:
+            await message.reply_text(
+                ALLOW_INVALID_DAYS_TEXT.format(max_days=MAX_ALLOW_DAYS)
+            )
+            return
     try:
-        result = access.allow_username(args[0], created_by=user.id)
+        result = access.allow_username(args[0], created_by=user.id, days=days)
     except ValueError:
         await message.reply_text(ALLOW_INVALID_USERNAME_TEXT)
         return
@@ -394,11 +431,12 @@ async def allow_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
-    code_text = html.escape(result.access_id.display_code)
     try:
         sent = await context.bot.send_message(
             chat_id=target_id,
-            text=CODE_DM_TEXT.format(code=code_text, minutes=minutes),
+            text=build_code_dm_text(
+                html.escape(result.access_id.display_code), minutes, days
+            ),
             parse_mode=ParseMode.HTML,
         )
     except TelegramError as exc:
@@ -413,9 +451,19 @@ async def allow_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     delay = max(0.0, result.access_id.expires_at - access.now())
     schedule_code_deletion(context, target_id, sent.message_id, delay)
-    await message.reply_text(
-        ALLOW_SENT_TEXT.format(username=safe_username, minutes=minutes)
+    confirmation = ALLOW_SENT_TEXT.format(
+        username=safe_username, minutes=minutes
     )
+    confirmation += (
+        ALLOW_SENT_DAYS_TEXT.format(days=days)
+        if days
+        else ALLOW_SENT_PERMANENT_TEXT
+    )
+    await message.reply_text(confirmation)
+
+
+def _format_time(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M")
 
 
 def format_allowed_users(users: list[AllowedUser], limit: int = 50) -> str:
@@ -424,9 +472,13 @@ def format_allowed_users(users: list[AllowedUser], limit: int = 50) -> str:
     lines = [USERS_HEADER_TEXT.format(count=len(users))]
     for index, user in enumerate(users[:limit], start=1):
         line = f"{index}. @{user.username} (ID: {user.user_id})"
+        details: list[str] = []
         if user.allowed_at is not None:
-            since = datetime.fromtimestamp(user.allowed_at).strftime("%Y-%m-%d %H:%M")
-            line += f" — since {since}"
+            details.append(f"since {_format_time(user.allowed_at)}")
+        if user.expires_at is not None:
+            details.append(f"expires {_format_time(user.expires_at)}")
+        if details:
+            line += f" — {', '.join(details)}"
         lines.append(line)
     if len(users) > limit:
         lines.append(USERS_MORE_TEXT.format(count=len(users) - limit))

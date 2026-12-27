@@ -13,7 +13,7 @@ import httpx
 from telegram.error import TelegramError
 
 import ai
-from access import CODE_ALPHABET, AccessControl
+from access import CODE_ALPHABET, MAX_ALLOW_DAYS, AccessControl, AllowedUser
 from ai import AIConfig, AIError, DeepSeekClient
 from bot import (
     ACCESS_EXPIRED_TEXT,
@@ -26,12 +26,17 @@ from bot import (
     ALLOW_ADMIN_ACCOUNT_TEXT,
     ALLOW_ADMIN_ONLY_TEXT,
     ALLOW_ALREADY_TEXT,
+    ALLOW_INVALID_DAYS_TEXT,
     ALLOW_INVALID_USERNAME_TEXT,
     ALLOW_NOT_STARTED_TEXT,
     ALLOW_PRIVATE_ONLY_TEXT,
     ALLOW_SEND_FAILED_TEXT,
+    ALLOW_SENT_DAYS_TEXT,
+    ALLOW_SENT_PERMANENT_TEXT,
     ALLOW_SENT_TEXT,
     ALLOW_USAGE_TEXT,
+    CODE_DM_DAYS_TEXT,
+    CODE_DM_PERMANENT_TEXT,
     CODE_DM_TEXT,
     ECHO_USAGE_TEXT,
     REVOKE_ADMIN_ACCOUNT_TEXT,
@@ -47,6 +52,7 @@ from bot import (
     ai_chat,
     allow_command,
     build_application,
+    build_code_dm_text,
     echo,
     format_allowed_users,
     get_token,
@@ -590,6 +596,87 @@ class AccessControlTests(unittest.TestCase):
         self.assertEqual([(u.user_id, u.username) for u in users], [(200, "alice_1"), (300, "bob_1")])
         self.assertEqual(users[0].allowed_at, 1234.0)
 
+    def test_allow_with_days_expires_after_redeem(self) -> None:
+        clock = FakeClock(1000.0)
+        access = make_access(clock=clock)
+        result = access.allow_username(
+            "alice_1", created_by=ADMIN_ID, days=7
+        )
+        assert result.access_id is not None
+        self.assertEqual(result.access_id.days, 7)
+        self.assertEqual(
+            access.redeem(
+                result.access_id.code, user_id=200, username="alice_1"
+            ).status,
+            "ok",
+        )
+        users = access.list_allowed()
+        self.assertEqual(users[0].expires_at, 1000.0 + 7 * 86400.0)
+        clock.now += 7 * 86400.0 - 1
+        self.assertTrue(access.is_allowed(200))
+        self.assertTrue(access.has_access(200, "alice_1"))
+        clock.now += 1
+        self.assertFalse(access.is_allowed(200))
+        self.assertFalse(access.has_access(200, "alice_1"))
+        self.assertEqual(access.list_allowed(), [])
+
+    def test_allow_rejects_invalid_days(self) -> None:
+        access = make_access()
+        for bad in (0, -1, MAX_ALLOW_DAYS + 1, True, 1.5):
+            with self.subTest(days=bad):
+                with self.assertRaises(ValueError):
+                    access.allow_username(
+                        "alice_1", created_by=ADMIN_ID, days=bad  # type: ignore[arg-type]
+                    )
+
+    def test_permanent_access_has_no_expiry(self) -> None:
+        access = make_access()
+        result = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert result.access_id is not None
+        self.assertIsNone(result.access_id.days)
+        access.redeem(result.access_id.code, user_id=200, username="alice_1")
+        self.assertIsNone(access.list_allowed()[0].expires_at)
+
+    def test_expired_temporary_user_can_be_allowed_again(self) -> None:
+        clock = FakeClock(1000.0)
+        access = make_access(clock=clock)
+        first = access.allow_username(
+            "alice_1", created_by=ADMIN_ID, days=1
+        )
+        assert first.access_id is not None
+        access.redeem(first.access_id.code, user_id=200, username="alice_1")
+        clock.now += 86400.0
+        self.assertFalse(access.is_allowed(200))
+        second = access.allow_username(
+            "alice_1", created_by=ADMIN_ID, days=2
+        )
+        self.assertEqual(second.status, "created")
+        assert second.access_id is not None
+        self.assertEqual(
+            access.redeem(
+                second.access_id.code, user_id=200, username="alice_1"
+            ).status,
+            "ok",
+        )
+        self.assertEqual(
+            access.list_allowed()[0].expires_at, clock.now + 2 * 86400.0
+        )
+
+    def test_expired_temporary_user_does_not_block_permanent_allow(self) -> None:
+        clock = FakeClock(1000.0)
+        access = make_access(clock=clock)
+        first = access.allow_username(
+            "alice_1", created_by=ADMIN_ID, days=1
+        )
+        assert first.access_id is not None
+        access.redeem(first.access_id.code, user_id=200, username="alice_1")
+        clock.now += 86401.0
+        second = access.allow_username("alice_1", created_by=ADMIN_ID)
+        self.assertEqual(second.status, "created")
+        assert second.access_id is not None
+        access.redeem(second.access_id.code, user_id=200, username="alice_1")
+        self.assertIsNone(access.list_allowed()[0].expires_at)
+
     def test_revoke_username_removes_access_and_persists(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "access.json"
@@ -738,7 +825,12 @@ class AccessHandlerTests(unittest.IsolatedAsyncioTestCase):
         display_code = match.group(1)
         code = display_code.replace("-", "")
         self.assertEqual(
-            dm_text, CODE_DM_TEXT.format(code=display_code, minutes=10)
+            dm_text,
+            CODE_DM_TEXT.format(
+                code=display_code,
+                minutes=10,
+                validity=CODE_DM_PERMANENT_TEXT,
+            ),
         )
         self.assertEqual(scheduler.scheduled, [(200, 5001, 600.0)])
         deletions = access.pending_deletions()
@@ -761,12 +853,82 @@ class AccessHandlerTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             message.text_replies,
-            [ALLOW_SENT_TEXT.format(username="alice_1", minutes=10)],
+            [
+                ALLOW_SENT_TEXT.format(username="alice_1", minutes=10)
+                + ALLOW_SENT_PERMANENT_TEXT
+            ],
         )
         dm_text = bot.sent_html[0][1]
         code = re.search(r"<code>([A-Z0-9-]+)</code>", dm_text)
         assert code is not None
         self.assertNotIn(code.group(1), message.text_replies[0])
+
+    async def test_admin_allow_with_days_sends_expiring_access(self) -> None:
+        clock = FakeClock(1000.0)
+        access = make_access(clock=clock)
+        access.remember_user(200, "alice_1", private_chat=True)
+        bot = FakeBot()
+        message = FakeMessage()
+        await allow_command(
+            make_update(message),
+            make_context(bot=bot, access=access, args=["@alice_1", "30"]),
+        )
+        dm_text = bot.sent_html[0][1]
+        display_code = re.search(r"<code>([A-Z0-9-]+)</code>", dm_text).group(1)  # type: ignore[union-attr]
+        self.assertEqual(
+            dm_text,
+            CODE_DM_TEXT.format(
+                code=display_code,
+                minutes=10,
+                validity=CODE_DM_DAYS_TEXT.format(days=30),
+            ),
+        )
+        self.assertEqual(
+            message.text_replies,
+            [
+                ALLOW_SENT_TEXT.format(username="alice_1", minutes=10)
+                + ALLOW_SENT_DAYS_TEXT.format(days=30)
+            ],
+        )
+        code = display_code.replace("-", "")
+        self.assertEqual(
+            access.redeem(code, user_id=200, username="alice_1").status, "ok"
+        )
+        self.assertTrue(access.is_allowed(200))
+        self.assertEqual(
+            access.list_allowed()[0].expires_at, 1000.0 + 30 * 86400.0
+        )
+        clock.now += 30 * 86400.0 - 1
+        self.assertTrue(access.is_allowed(200))
+        clock.now += 1
+        self.assertFalse(access.is_allowed(200))
+
+    async def test_admin_allow_with_invalid_days_is_rejected(self) -> None:
+        access = make_access()
+        access.remember_user(200, "alice_1", private_chat=True)
+        for bad_days in ("0", "-5", "abc", "1.5", str(MAX_ALLOW_DAYS + 1)):
+            with self.subTest(days=bad_days):
+                bot = FakeBot()
+                message = FakeMessage()
+                await allow_command(
+                    make_update(message),
+                    make_context(
+                        bot=bot, access=access, args=["@alice_1", bad_days]
+                    ),
+                )
+                self.assertEqual(
+                    message.text_replies,
+                    [ALLOW_INVALID_DAYS_TEXT.format(max_days=MAX_ALLOW_DAYS)],
+                )
+                self.assertEqual(bot.sent_html, [])
+
+    async def test_admin_allow_with_too_many_args_shows_usage(self) -> None:
+        message = FakeMessage()
+        await allow_command(
+            make_update(message),
+            make_context(args=["@alice_1", "5", "extra"]),
+        )
+        self.assertEqual(message.text_replies, [ALLOW_USAGE_TEXT])
 
     async def test_admin_allow_when_user_has_not_started_bot(self) -> None:
         access = make_access()
@@ -819,6 +981,56 @@ class AccessHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(access.has_pending("alice_1"))
         self.assertEqual(scheduler.scheduled, [])
         self.assertEqual(access.pending_deletions(), [])
+
+    async def test_temporary_access_expires_and_blocks_ai_and_commands(self) -> None:
+        clock = FakeClock(1000.0)
+        access = make_access(clock=clock)
+        access.remember_user(200, "alice_1", private_chat=True)
+        ai_client = FakeAI(reply_text="Hi")
+        bot = FakeBot()
+        context = make_context(
+            ai_client=ai_client,
+            bot=bot,
+            access=access,
+            args=["@alice_1", "2"],
+        )
+        await allow_command(make_update(FakeMessage()), context)
+        dm_text = bot.sent_html[0][1]
+        code = re.search(r"<code>([A-Z0-9-]+)</code>", dm_text).group(1)  # type: ignore[union-attr]
+        code = code.replace("-", "")
+        await ai_chat(
+            make_update(FakeMessage(text=code), user_id=200, username="alice_1"),
+            context,
+        )
+        self.assertTrue(access.is_allowed(200))
+
+        chat = FakeMessage(text="Hello AI")
+        await ai_chat(
+            make_update(chat, user_id=200, username="alice_1"), context
+        )
+        self.assertEqual(ai_client.prompts, ["Hello AI"])
+
+        clock.now += 2 * 86400.0 + 1
+        self.assertFalse(access.has_access(200, "alice_1"))
+
+        expired_chat = FakeMessage(text="Hello AI")
+        await ai_chat(
+            make_update(expired_chat, user_id=200, username="alice_1"), context
+        )
+        self.assertEqual(ai_client.prompts, ["Hello AI"])
+        self.assertEqual(expired_chat.text_replies, [ACCESS_INVALID_TEXT])
+
+        expired_ping = FakeMessage()
+        await ping(
+            make_update(expired_ping, user_id=200, username="alice_1"), context
+        )
+        self.assertEqual(expired_ping.html_replies, [ACCESS_REQUIRED_TEXT])
+
+        expired_start = FakeMessage()
+        await start(
+            make_update(expired_start, user_id=200, username="alice_1"), context
+        )
+        self.assertEqual(expired_start.html_replies, [ACCESS_REQUIRED_TEXT])
 
     async def test_allowed_user_redeems_code_from_dm(self) -> None:
         access = make_access()
@@ -1003,6 +1215,33 @@ class UserManagementHandlerTests(unittest.IsolatedAsyncioTestCase):
         rendered = format_allowed_users(access.list_allowed())
         self.assertIn("Users with access: 1", rendered)
         self.assertIn("1. @alice_1 (ID: 200)", rendered)
+        self.assertNotIn("expires", rendered)
+
+    def test_format_allowed_users_shows_expiry(self) -> None:
+        rendered = format_allowed_users(
+            [
+                AllowedUser(
+                    user_id=200,
+                    username="alice_1",
+                    allowed_at=1000.0,
+                    expires_at=1000.0 + 30 * 86400.0,
+                )
+            ]
+        )
+        self.assertIn("@alice_1 (ID: 200)", rendered)
+        self.assertIn("expires", rendered)
+
+    def test_expired_temporary_user_is_removed_from_users_list(self) -> None:
+        clock = FakeClock(1000.0)
+        access = make_access(clock=clock)
+        result = access.allow_username(
+            "alice_1", created_by=ADMIN_ID, days=1
+        )
+        assert result.access_id is not None
+        access.redeem(result.access_id.code, user_id=200, username="alice_1")
+        self.assertEqual(len(access.list_allowed()), 1)
+        clock.now += 86401.0
+        self.assertEqual(access.list_allowed(), [])
 
     async def test_admin_can_revoke_user(self) -> None:
         access = self.make_access_with_user()

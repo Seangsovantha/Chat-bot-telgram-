@@ -1,28 +1,48 @@
 import os
+import re
+import tempfile
 import unittest
+from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
 
 import ai
+from access import CODE_ALPHABET, AccessControl
 from ai import AIConfig, AIError, DeepSeekClient
 from bot import (
+    ACCESS_EXPIRED_TEXT,
+    ACCESS_GRANTED_TEXT,
+    ACCESS_INVALID_TEXT,
+    ACCESS_REQUIRED_TEXT,
+    ACCESS_WRONG_USER_TEXT,
     AI_ERROR_TEXT,
     AI_NOT_CONFIGURED_TEXT,
+    ALLOW_ADMIN_ACCOUNT_TEXT,
+    ALLOW_ADMIN_ONLY_TEXT,
+    ALLOW_ALREADY_TEXT,
+    ALLOW_INVALID_USERNAME_TEXT,
+    ALLOW_PRIVATE_ONLY_TEXT,
+    ALLOW_USAGE_TEXT,
     ECHO_USAGE_TEXT,
     ai_chat,
+    allow_command,
     build_application,
     echo,
     get_token,
     has_bot_mention,
     help_command,
     ping,
+    show_id,
     split_message,
     start,
     strip_bot_mention,
     unknown_command,
 )
+
+ADMIN_ID = 100
 
 
 class FakeBot:
@@ -76,20 +96,58 @@ class FakeAI:
         return self.reply_text
 
 
-def make_update(message: FakeMessage, first_name: str = "Sokha") -> SimpleNamespace:
+class FakeClock:
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def make_access(
+    *,
+    admin_id: int | None = ADMIN_ID,
+    admin_username: str | None = None,
+    clock: Callable[[], float] | None = None,
+    path: Path | None = None,
+) -> AccessControl:
+    return AccessControl(
+        path,
+        admin_id=admin_id,
+        admin_username=admin_username,
+        clock=clock if clock is not None else FakeClock(),
+    )
+
+
+def make_update(
+    message: FakeMessage,
+    first_name: str = "Sokha",
+    user_id: int = ADMIN_ID,
+    username: str | None = "sokha",
+) -> SimpleNamespace:
     return SimpleNamespace(
         message=message,
-        effective_user=SimpleNamespace(first_name=first_name),
+        effective_user=SimpleNamespace(
+            id=user_id,
+            username=username,
+            first_name=first_name,
+        ),
     )
 
 
 def make_context(
-    ai_client: object | None = None, bot: FakeBot | None = None
+    ai_client: object | None = None,
+    bot: FakeBot | None = None,
+    access: AccessControl | None = None,
+    args: list[str] | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         bot=bot or FakeBot(),
-        bot_data={"ai_client": ai_client},
-        args=None,
+        bot_data={
+            "ai_client": ai_client,
+            "access": access if access is not None else make_access(),
+        },
+        args=args,
     )
 
 
@@ -128,13 +186,12 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_echo_joins_words(self) -> None:
         message = FakeMessage()
-        context = SimpleNamespace(args=["hello", "world"])
-        await echo(make_update(message), context)
+        await echo(make_update(message), make_context(args=["hello", "world"]))
         self.assertEqual(message.text_replies, ["hello world"])
 
     async def test_echo_without_text_shows_usage(self) -> None:
         message = FakeMessage()
-        await echo(make_update(message), SimpleNamespace(args=None))
+        await echo(make_update(message), make_context(args=[]))
         self.assertEqual(message.text_replies, [ECHO_USAGE_TEXT])
 
     async def test_unknown_command_points_to_help_in_private_chat(self) -> None:
@@ -242,6 +299,431 @@ class AIChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(message.text_replies), 1)
         self.assertEqual(len(message.text_replies[0]), 4000)
         self.assertEqual(bot.sent_messages, [(42, "a" * 500)])
+
+
+class AccessControlTests(unittest.TestCase):
+    def test_admin_is_a_single_configured_numeric_id(self) -> None:
+        access = make_access(admin_id=500)
+        self.assertTrue(access.is_admin(500, "anyone"))
+        self.assertFalse(access.is_admin(501, "anyone"))
+        self.assertFalse(access.has_access(501, "alice_1"))
+        self.assertTrue(access.has_access(500, None))
+
+    def test_admin_claimed_from_username_and_saved_as_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "access.json"
+            access = make_access(
+                admin_id=None, admin_username="@ASSKA_COM", path=path
+            )
+            self.assertIsNone(access.admin_id)
+            self.assertFalse(access.is_admin(200, "someone"))
+            self.assertTrue(access.is_admin(555, "asska_com"))
+            self.assertEqual(access.admin_id, 555)
+
+            reloaded = make_access(
+                admin_id=None, admin_username="@ASSKA_COM", path=path
+            )
+            self.assertEqual(reloaded.admin_id, 555)
+            self.assertTrue(reloaded.is_admin(555, None))
+            self.assertFalse(reloaded.is_admin(777, "asska_com"))
+
+    def test_from_env_reads_admin_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "access.json"
+            env = {"ADMIN_USERNAME": "@ASSKA_COM", "ADMIN_ID": ""}
+            with patch.dict(os.environ, env, clear=True):
+                access = AccessControl.from_env(path)
+            self.assertEqual(access.admin_username, "asska_com")
+            self.assertIsNone(access.admin_id)
+
+            env = {"ADMIN_USERNAME": "ignored_user", "ADMIN_ID": "12345"}
+            with patch.dict(os.environ, env, clear=True):
+                access = AccessControl.from_env(path)
+            self.assertEqual(access.admin_id, 12345)
+
+    def test_allow_generates_single_use_random_id(self) -> None:
+        access = make_access()
+        result = access.allow_username("@Alice_01", created_by=ADMIN_ID)
+        self.assertEqual(result.status, "created")
+        self.assertEqual(result.username, "alice_01")
+        assert result.access_id is not None
+        code = result.access_id.code
+        self.assertEqual(len(code), 8)
+        self.assertTrue(all(char in CODE_ALPHABET for char in code))
+        self.assertEqual(result.access_id.display_code, f"{code[:4]}-{code[4:]}")
+
+        redeem = access.redeem(
+            result.access_id.display_code.lower(),
+            user_id=200,
+            username="Alice_01",
+        )
+        self.assertEqual(redeem.status, "ok")
+        self.assertTrue(access.is_allowed(200))
+        again = access.redeem(code, user_id=200, username="Alice_01")
+        self.assertEqual(again.status, "invalid")
+
+    def test_allow_rejects_invalid_username(self) -> None:
+        access = make_access()
+        for bad in ("bad name", "@", "123456", "ab"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    access.allow_username(bad, created_by=ADMIN_ID)
+
+    def test_allow_reports_admin_and_already_allowed(self) -> None:
+        access = make_access(admin_username="asska_com")
+        self.assertEqual(
+            access.allow_username("@ASSKA_COM", created_by=ADMIN_ID).status,
+            "admin_account",
+        )
+        first = access.allow_username("@alice_1", created_by=ADMIN_ID)
+        assert first.access_id is not None
+        self.assertEqual(
+            access.redeem(
+                first.access_id.code, user_id=200, username="alice_1"
+            ).status,
+            "ok",
+        )
+        again = access.allow_username("alice_1", created_by=ADMIN_ID)
+        self.assertEqual(again.status, "already_allowed")
+
+    def test_wrong_username_cannot_redeem_code(self) -> None:
+        access = make_access()
+        result = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert result.access_id is not None
+        wrong = access.redeem(
+            result.access_id.code, user_id=300, username="bob_1"
+        )
+        self.assertEqual(wrong.status, "wrong_user")
+        self.assertFalse(access.is_allowed(300))
+        no_username = access.redeem(
+            result.access_id.code, user_id=300, username=None
+        )
+        self.assertEqual(no_username.status, "wrong_user")
+        ok = access.redeem(
+            result.access_id.code, user_id=300, username="alice_1"
+        )
+        self.assertEqual(ok.status, "ok")
+
+    def test_code_expires_after_ten_minutes(self) -> None:
+        clock = FakeClock(1000.0)
+        access = make_access(clock=clock)
+        just_before = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert just_before.access_id is not None
+        clock.now += 599.0
+        self.assertEqual(
+            access.redeem(
+                just_before.access_id.code, user_id=200, username="alice_1"
+            ).status,
+            "ok",
+        )
+
+        clock.now += 1.0
+        late = access.allow_username("bob_1", created_by=ADMIN_ID)
+        assert late.access_id is not None
+        clock.now += 600.0
+        expired = access.redeem(
+            late.access_id.code, user_id=300, username="bob_1"
+        )
+        self.assertEqual(expired.status, "expired")
+        self.assertFalse(access.is_allowed(300))
+        clock.now += 1.0
+        self.assertEqual(
+            access.redeem(late.access_id.code, user_id=300, username="bob_1").status,
+            "invalid",
+        )
+
+    def test_new_allow_replaces_previous_pending_code(self) -> None:
+        access = make_access()
+        first = access.allow_username("alice_1", created_by=ADMIN_ID)
+        second = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert first.access_id is not None and second.access_id is not None
+        self.assertNotEqual(first.access_id.code, second.access_id.code)
+        self.assertEqual(
+            access.redeem(
+                first.access_id.code, user_id=200, username="alice_1"
+            ).status,
+            "invalid",
+        )
+        self.assertEqual(
+            access.redeem(
+                second.access_id.code, user_id=200, username="alice_1"
+            ).status,
+            "ok",
+        )
+
+    def test_allowed_users_and_pending_ids_persist_to_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "access.json"
+            clock = FakeClock(1000.0)
+            access = make_access(clock=clock, path=path)
+            alice = access.allow_username("alice_1", created_by=ADMIN_ID)
+            assert alice.access_id is not None
+            self.assertEqual(
+                access.redeem(
+                    alice.access_id.code, user_id=200, username="alice_1"
+                ).status,
+                "ok",
+            )
+            bob = access.allow_username("bob_1", created_by=ADMIN_ID)
+            assert bob.access_id is not None
+
+            reloaded = make_access(clock=clock, path=path)
+            self.assertTrue(reloaded.is_allowed(200))
+            self.assertEqual(
+                reloaded.redeem(
+                    bob.access_id.code, user_id=300, username="bob_1"
+                ).status,
+                "ok",
+            )
+
+
+class AccessHandlerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unauthorized_start_asks_for_access_id(self) -> None:
+        message = FakeMessage()
+        await start(
+            make_update(message, user_id=200, username="alice_1"), make_context()
+        )
+        self.assertEqual(message.html_replies, [ACCESS_REQUIRED_TEXT])
+        self.assertEqual(message.text_replies, [])
+
+    async def test_unauthorized_private_text_is_denied(self) -> None:
+        message = FakeMessage(text="Hello AI")
+        ai_client = FakeAI()
+        await ai_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(ai_client=ai_client),
+        )
+        self.assertEqual(ai_client.prompts, [])
+        self.assertEqual(message.text_replies, [ACCESS_INVALID_TEXT])
+
+    async def test_valid_access_id_grants_access_then_ai_replies(self) -> None:
+        access = make_access()
+        generated = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert generated.access_id is not None
+        ai_client = FakeAI(reply_text="Hi Alice")
+        context = make_context(ai_client=ai_client, access=access)
+        message = FakeMessage(text=generated.access_id.display_code)
+        await ai_chat(
+            make_update(message, user_id=200, username="alice_1"), context
+        )
+        self.assertEqual(
+            message.html_replies, [ACCESS_GRANTED_TEXT.format(name="Sokha")]
+        )
+        self.assertTrue(access.is_allowed(200))
+
+        next_message = FakeMessage(text="Hello AI")
+        await ai_chat(
+            make_update(next_message, user_id=200, username="alice_1"), context
+        )
+        self.assertEqual(ai_client.prompts, ["Hello AI"])
+        self.assertEqual(next_message.text_replies, ["Hi Alice"])
+
+    async def test_expired_access_id_is_denied(self) -> None:
+        clock = FakeClock()
+        access = make_access(clock=clock)
+        generated = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert generated.access_id is not None
+        clock.now += 601.0
+        message = FakeMessage(text=generated.access_id.code)
+        await ai_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(access=access),
+        )
+        self.assertEqual(
+            message.text_replies, [ACCESS_EXPIRED_TEXT.format(minutes=10)]
+        )
+        self.assertFalse(access.is_allowed(200))
+
+    async def test_code_for_another_username_is_denied(self) -> None:
+        access = make_access()
+        generated = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert generated.access_id is not None
+        message = FakeMessage(text=generated.access_id.code)
+        await ai_chat(
+            make_update(message, user_id=300, username="bob_1"),
+            make_context(access=access),
+        )
+        self.assertEqual(message.text_replies, [ACCESS_WRONG_USER_TEXT])
+
+    async def test_unauthorized_private_commands_are_blocked(self) -> None:
+        ping_message = FakeMessage()
+        await ping(
+            make_update(ping_message, user_id=200, username="alice_1"),
+            make_context(),
+        )
+        self.assertEqual(ping_message.html_replies, [ACCESS_REQUIRED_TEXT])
+        self.assertEqual(ping_message.text_replies, [])
+
+        help_message = FakeMessage()
+        await help_command(
+            make_update(help_message, user_id=200, username="alice_1"),
+            make_context(),
+        )
+        self.assertEqual(help_message.html_replies, [ACCESS_REQUIRED_TEXT])
+
+    async def test_unauthorized_group_commands_and_mentions_are_ignored(self) -> None:
+        help_message = FakeMessage(text="/help", chat_type="group")
+        await help_command(
+            make_update(help_message, user_id=200, username="alice_1"),
+            make_context(),
+        )
+        self.assertEqual(help_message.html_replies, [])
+
+        mention = FakeMessage(text="@store2234_bot hello", chat_type="group")
+        ai_client = FakeAI()
+        await ai_chat(
+            make_update(mention, user_id=200, username="alice_1"),
+            make_context(ai_client=ai_client),
+        )
+        self.assertEqual(ai_client.prompts, [])
+        self.assertEqual(mention.text_replies, [])
+        self.assertEqual(mention.html_replies, [])
+
+    async def test_admin_allow_generates_one_time_code(self) -> None:
+        access = make_access()
+        message = FakeMessage()
+        await allow_command(
+            make_update(message),
+            make_context(access=access, args=["@alice_1"]),
+        )
+        self.assertEqual(len(message.html_replies), 1)
+        reply = message.html_replies[0]
+        self.assertIn("@alice_1", reply)
+        self.assertIn("10 minutes", reply)
+        match = re.search(r"<code>([A-Z0-9-]+)</code>", reply)
+        self.assertIsNotNone(match)
+        assert match is not None
+        self.assertEqual(
+            access.redeem(
+                match.group(1), user_id=200, username="alice_1"
+            ).status,
+            "ok",
+        )
+
+    async def test_non_admin_cannot_use_allow(self) -> None:
+        access = make_access()
+        message = FakeMessage()
+        await allow_command(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(access=access, args=["@bob_1"]),
+        )
+        self.assertEqual(message.text_replies, [ALLOW_ADMIN_ONLY_TEXT])
+
+    async def test_admin_allow_requires_private_chat(self) -> None:
+        message = FakeMessage(chat_type="group")
+        await allow_command(
+            make_update(message),
+            make_context(args=["@alice_1"]),
+        )
+        self.assertEqual(message.text_replies, [ALLOW_PRIVATE_ONLY_TEXT])
+
+    async def test_admin_allow_usage_and_invalid_username(self) -> None:
+        usage_message = FakeMessage()
+        await allow_command(
+            make_update(usage_message), make_context(args=[])
+        )
+        self.assertEqual(usage_message.text_replies, [ALLOW_USAGE_TEXT])
+
+        invalid_message = FakeMessage()
+        await allow_command(
+            make_update(invalid_message), make_context(args=["bad name"])
+        )
+        self.assertEqual(
+            invalid_message.text_replies, [ALLOW_INVALID_USERNAME_TEXT]
+        )
+
+    async def test_admin_allow_reports_already_allowed_and_admin_account(self) -> None:
+        access = make_access(admin_username="asska_com")
+        generated = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert generated.access_id is not None
+        self.assertEqual(
+            access.redeem(
+                generated.access_id.code, user_id=200, username="alice_1"
+            ).status,
+            "ok",
+        )
+
+        already = FakeMessage()
+        await allow_command(
+            make_update(already),
+            make_context(access=access, args=["@alice_1"]),
+        )
+        self.assertEqual(
+            already.text_replies,
+            [ALLOW_ALREADY_TEXT.format(username="alice_1")],
+        )
+
+        admin_account = FakeMessage()
+        await allow_command(
+            make_update(admin_account),
+            make_context(access=access, args=["@ASSKA_COM"]),
+        )
+        self.assertEqual(
+            admin_account.text_replies, [ALLOW_ADMIN_ACCOUNT_TEXT]
+        )
+
+    async def test_admin_is_claimed_by_username_on_first_use(self) -> None:
+        access = AccessControl(
+            None,
+            admin_id=None,
+            admin_username="asska_com",
+            clock=FakeClock(),
+        )
+        admin_message = FakeMessage()
+        await start(
+            make_update(admin_message, user_id=777, username="asska_com"),
+            make_context(access=access),
+        )
+        self.assertEqual(access.admin_id, 777)
+        self.assertTrue(admin_message.html_replies)
+        self.assertIn("Hello", admin_message.html_replies[0])
+
+        other_message = FakeMessage()
+        await start(
+            make_update(other_message, user_id=888, username="other_user"),
+            make_context(access=access),
+        )
+        self.assertEqual(other_message.html_replies, [ACCESS_REQUIRED_TEXT])
+
+    async def test_show_id_reports_user_id_and_status(self) -> None:
+        access = make_access()
+        admin_message = FakeMessage()
+        await show_id(
+            make_update(admin_message), make_context(access=access)
+        )
+        self.assertIn(str(ADMIN_ID), admin_message.text_replies[0])
+        self.assertIn("@sokha", admin_message.text_replies[0])
+        self.assertIn("Status: admin", admin_message.text_replies[0])
+
+        user_message = FakeMessage()
+        await show_id(
+            make_update(user_message, user_id=200, username="alice_1"),
+            make_context(access=access),
+        )
+        self.assertIn("Your Telegram ID: 200", user_message.text_replies[0])
+        self.assertIn("Status: not allowed", user_message.text_replies[0])
+
+    async def test_help_shows_admin_commands_only_to_admin(self) -> None:
+        admin_message = FakeMessage()
+        await help_command(make_update(admin_message), make_context())
+        self.assertIn("/allow", admin_message.html_replies[0])
+
+        access = make_access()
+        generated = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert generated.access_id is not None
+        self.assertEqual(
+            access.redeem(
+                generated.access_id.code, user_id=200, username="alice_1"
+            ).status,
+            "ok",
+        )
+        user_message = FakeMessage()
+        await help_command(
+            make_update(user_message, user_id=200, username="alice_1"),
+            make_context(access=access),
+        )
+        self.assertIn("/help", user_message.html_replies[0])
+        self.assertNotIn("/allow", user_message.html_replies[0])
 
 
 class SplitMessageTests(unittest.TestCase):
@@ -369,11 +851,13 @@ class DeepSeekClientTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ApplicationTests(unittest.TestCase):
-    def test_build_application_registers_handlers_and_ai_client(self) -> None:
+    def test_build_application_registers_handlers_and_services(self) -> None:
         ai_client = FakeAI()
-        application = build_application("123456:TEST", ai_client)
-        self.assertEqual(len(application.handlers[0]), 6)
+        access = make_access()
+        application = build_application("123456:TEST", ai_client, access)
+        self.assertEqual(len(application.handlers[0]), 8)
         self.assertIs(application.bot_data["ai_client"], ai_client)
+        self.assertIs(application.bot_data["access"], access)
 
 
 if __name__ == "__main__":

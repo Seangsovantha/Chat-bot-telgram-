@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
-from telegram import Message, Update
+from telegram import Message, Update, User
 from telegram.constants import ChatAction
 from telegram.error import InvalidToken, TelegramError
 from telegram.ext import (
@@ -21,6 +21,7 @@ from telegram.ext import (
     filters,
 )
 
+from access import AccessControl, RedeemResult
 from ai import AIConfig, AIError, DeepSeekClient
 
 logger = logging.getLogger(__name__)
@@ -40,9 +41,15 @@ HELP_TEXT = (
     "/start - Show the welcome message\n"
     "/help - Show this help message\n"
     "/ping - Check whether the bot is alive\n"
-    "/echo &lt;text&gt; - Repeat the text you send\n\n"
+    "/echo &lt;text&gt; - Repeat the text you send\n"
+    "/id - Show your Telegram user ID\n\n"
     "Send me any text message to chat with AI. "
     "In groups, mention me (@{username}) or reply to my message."
+)
+ADMIN_HELP_TEXT = (
+    "\n\n<b>Admin only</b>\n"
+    "/allow &lt;@username&gt; - Generate a one-time access ID "
+    "valid for {minutes} minutes"
 )
 ECHO_USAGE_TEXT = "Usage: /echo <text>\nExample: /echo Hello world"
 AI_NOT_CONFIGURED_TEXT = (
@@ -51,6 +58,39 @@ AI_NOT_CONFIGURED_TEXT = (
 AI_ERROR_TEXT = (
     "Sorry, I couldn't get an answer from the AI service right now. "
     "Please try again in a moment."
+)
+ACCESS_REQUIRED_TEXT = (
+    "🔒 This bot is private.\n\n"
+    "Send your access ID to continue. "
+    "The admin can generate one for your Telegram username."
+)
+ACCESS_INVALID_TEXT = (
+    "❌ Invalid access ID. Check the code and try again."
+)
+ACCESS_EXPIRED_TEXT = (
+    "⌛ This access ID has expired. Access IDs are valid for {minutes} minutes.\n"
+    "Ask the admin for a new one."
+)
+ACCESS_WRONG_USER_TEXT = (
+    "❌ This access ID is not valid for your Telegram account.\n"
+    "The ID must match the username the admin allowed."
+)
+ACCESS_GRANTED_TEXT = (
+    "✅ Access granted, {name}! You can now use the bot.\n"
+    "Send /help to see the commands."
+)
+ALLOW_USAGE_TEXT = "Usage: /allow @username\nExample: /allow @alice"
+ALLOW_INVALID_USERNAME_TEXT = (
+    "That doesn't look like a valid Telegram username.\n" + ALLOW_USAGE_TEXT
+)
+ALLOW_ADMIN_ONLY_TEXT = "⛔ Only the admin can use /allow."
+ALLOW_PRIVATE_ONLY_TEXT = "Please use /allow in a private chat with me."
+ALLOW_ALREADY_TEXT = "@{username} already has access."
+ALLOW_ADMIN_ACCOUNT_TEXT = "You are the admin and already have full access."
+ALLOW_CREATED_TEXT = (
+    "🎟 Access ID for @{username}: <code>{code}</code>\n\n"
+    "Valid for {minutes} minutes. One-time use only.\n"
+    "Send this ID to @{username}; they must send it to me in a private chat."
 )
 
 
@@ -78,12 +118,40 @@ def build_ai_client() -> DeepSeekClient | None:
     return DeepSeekClient(config)
 
 
+def get_access(context: ContextTypes.DEFAULT_TYPE) -> AccessControl:
+    return context.bot_data["access"]
+
+
+def ttl_minutes(access: AccessControl) -> int:
+    return max(1, round(access.ttl_seconds / 60))
+
+
+async def ensure_access(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> bool:
+    message = update.message
+    user = update.effective_user
+    if message is None or user is None:
+        return False
+    access = get_access(context)
+    if access.has_access(user.id, user.username):
+        return True
+    if message.chat.type == "private":
+        await message.reply_html(ACCESS_REQUIRED_TEXT)
+    return False
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.message
-    if message is None:
-        return
     user = update.effective_user
-    raw_name = user.first_name if user and user.first_name else "there"
+    if message is None or user is None:
+        return
+    access = get_access(context)
+    if not access.has_access(user.id, user.username):
+        if message.chat.type == "private":
+            await message.reply_html(ACCESS_REQUIRED_TEXT)
+        return
+    raw_name = user.first_name if user.first_name else "there"
     name = html.escape(raw_name, quote=False)
     username = html.escape(bot_username(context))
     await message.reply_html(WELCOME_TEXT.format(name=name, username=username))
@@ -91,15 +159,24 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.message
-    if message is None:
+    user = update.effective_user
+    if message is None or user is None:
         return
+    if not await ensure_access(update, context):
+        return
+    access = get_access(context)
     username = html.escape(bot_username(context))
-    await message.reply_html(HELP_TEXT.format(username=username))
+    text = HELP_TEXT.format(username=username)
+    if access.is_admin(user.id, user.username):
+        text += ADMIN_HELP_TEXT.format(minutes=ttl_minutes(access))
+    await message.reply_html(text)
 
 
 async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.message
     if message is None:
+        return
+    if not await ensure_access(update, context):
         return
     await message.reply_text("Pong!")
 
@@ -108,11 +185,76 @@ async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.message
     if message is None:
         return
+    if not await ensure_access(update, context):
+        return
     text = " ".join(context.args or [])
     if not text:
         await message.reply_text(ECHO_USAGE_TEXT)
         return
     await message.reply_text(text)
+
+
+async def show_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+    access = get_access(context)
+    if access.is_admin(user.id, user.username):
+        status = "admin"
+    elif access.is_allowed(user.id):
+        status = "allowed"
+    else:
+        status = "not allowed"
+    username = f"@{user.username}" if user.username else "not set"
+    await message.reply_text(
+        f"Your Telegram ID: {user.id}\n"
+        f"Username: {username}\n"
+        f"Status: {status}"
+    )
+
+
+async def allow_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+    access = get_access(context)
+    if not access.is_admin(user.id, user.username):
+        if message.chat.type == "private":
+            await message.reply_text(ALLOW_ADMIN_ONLY_TEXT)
+        return
+    if message.chat.type != "private":
+        await message.reply_text(ALLOW_PRIVATE_ONLY_TEXT)
+        return
+    args = context.args or []
+    if len(args) != 1:
+        await message.reply_text(ALLOW_USAGE_TEXT)
+        return
+    try:
+        result = access.allow_username(args[0], created_by=user.id)
+    except ValueError:
+        await message.reply_text(ALLOW_INVALID_USERNAME_TEXT)
+        return
+    if result.status == "admin_account":
+        await message.reply_text(ALLOW_ADMIN_ACCOUNT_TEXT)
+        return
+    if result.status == "already_allowed":
+        await message.reply_text(
+            ALLOW_ALREADY_TEXT.format(
+                username=html.escape(result.username, quote=False)
+            )
+        )
+        return
+    if result.access_id is None:
+        return
+    await message.reply_html(
+        ALLOW_CREATED_TEXT.format(
+            username=html.escape(result.username, quote=False),
+            code=html.escape(result.access_id.display_code),
+            minutes=ttl_minutes(access),
+        )
+    )
 
 
 def has_bot_mention(text: str, username: str) -> bool:
@@ -165,13 +307,45 @@ async def send_long_text(
         await context.bot.send_message(chat_id=message.chat_id, text=chunk)
 
 
+async def send_redeem_result(
+    message: Message,
+    context: ContextTypes.DEFAULT_TYPE,
+    result: RedeemResult,
+    user: User,
+) -> None:
+    if result.status == "ok":
+        raw_name = user.first_name if user.first_name else "there"
+        name = html.escape(raw_name, quote=False)
+        await message.reply_html(ACCESS_GRANTED_TEXT.format(name=name))
+        logger.info("Access granted to user %s (@%s)", user.id, user.username or "-")
+    elif result.status == "expired":
+        await message.reply_text(
+            ACCESS_EXPIRED_TEXT.format(minutes=ttl_minutes(get_access(context)))
+        )
+    elif result.status == "wrong_user":
+        await message.reply_text(ACCESS_WRONG_USER_TEXT)
+    else:
+        await message.reply_text(ACCESS_INVALID_TEXT)
+
+
 async def ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.message
-    if message is None or message.text is None:
+    user = update.effective_user
+    if message is None or message.text is None or user is None:
+        return
+
+    access = get_access(context)
+    is_private = message.chat.type == "private"
+
+    if not access.has_access(user.id, user.username):
+        if is_private:
+            result = access.redeem(
+                message.text, user_id=user.id, username=user.username
+            )
+            await send_redeem_result(message, context, result, user)
         return
 
     username = bot_username(context)
-    is_private = message.chat.type == "private"
     if not is_private:
         bot_id = getattr(context.bot, "id", None)
         if not has_bot_mention(message.text, username) and not is_reply_to_bot(
@@ -209,6 +383,8 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     message = update.message
     if message is None:
         return
+    if not await ensure_access(update, context):
+        return
     if message.chat.type != "private":
         return
     await message.reply_text(
@@ -221,7 +397,9 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 def build_application(
-    token: str, ai_client: DeepSeekClient | None = None
+    token: str,
+    ai_client: DeepSeekClient | None = None,
+    access_control: AccessControl | None = None,
 ) -> Application:
     application = (
         Application.builder()
@@ -238,11 +416,14 @@ def build_application(
         .build()
     )
     application.bot_data["ai_client"] = ai_client
+    application.bot_data["access"] = access_control or AccessControl()
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("ping", ping))
     application.add_handler(CommandHandler("echo", echo))
+    application.add_handler(CommandHandler("id", show_id))
+    application.add_handler(CommandHandler("allow", allow_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ai_chat))
     application.add_handler(MessageHandler(filters.COMMAND, unknown_command))
     application.add_error_handler(error_handler)
@@ -267,7 +448,20 @@ def main() -> None:
         logger.error("%s", exc)
         sys.exit(1)
 
-    application = build_application(token, build_ai_client())
+    access_control = AccessControl.from_env()
+    if access_control.admin_id is not None:
+        logger.info("Admin ID configured: %s", access_control.admin_id)
+    elif access_control.admin_username:
+        logger.info(
+            "Admin username configured: @%s (admin ID is saved on first use).",
+            access_control.admin_username,
+        )
+    else:
+        logger.warning(
+            "No admin configured. Set ADMIN_USERNAME or ADMIN_ID in .env."
+        )
+
+    application = build_application(token, build_ai_client(), access_control)
     logger.info("Bot is starting. Press Ctrl+C to stop.")
     try:
         application.run_polling(allowed_updates=Update.ALL_TYPES)

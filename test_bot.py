@@ -13,8 +13,19 @@ import httpx
 from telegram.error import TelegramError
 
 import ai
+import speech
 from access import CODE_ALPHABET, MAX_ALLOW_DAYS, AccessControl, AllowedUser
 from ai import AIConfig, AIError, DeepSeekClient
+from speech import (
+    GoogleSpeechRecognizer,
+    SpeechError,
+    Transcript,
+    convert_to_flac,
+    find_ffmpeg,
+    has_khmer_text,
+    parse_google_response,
+    select_transcript,
+)
 from bot import (
     ACCESS_EXPIRED_TEXT,
     ACCESS_GRANTED_TEXT,
@@ -63,6 +74,9 @@ from bot import (
     USERS_ADMIN_ONLY_TEXT,
     USERS_EMPTY_TEXT,
     USERS_HEADER_TEXT,
+    VOICE_ERROR_TEXT,
+    VOICE_HEARD_TEXT,
+    VOICE_NOT_CONFIGURED_TEXT,
     DeletionScheduler,
     ai_chat,
     ai_command,
@@ -85,6 +99,7 @@ from bot import (
     strip_bot_mention,
     track_user,
     unknown_command,
+    voice_chat,
 )
 
 ADMIN_ID = 100
@@ -93,6 +108,14 @@ ADMIN_ID = 100
 class FakeSentMessage:
     def __init__(self, message_id: int) -> None:
         self.message_id = message_id
+
+
+class FakeFile:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    async def download_as_bytearray(self) -> bytearray:
+        return bytearray(self._data)
 
 
 class FakeBot:
@@ -104,6 +127,9 @@ class FakeBot:
         self.sent_html: list[tuple[int, str, str | None]] = []
         self.deleted_messages: list[tuple[int, int]] = []
         self.fail_send_to: int | None = None
+        self.files: dict[str, bytes] = {}
+        self.file_requests: list[str] = []
+        self.fail_get_file = False
         self._next_message_id = 5000
 
     async def send_chat_action(self, chat_id: int, action: str) -> None:
@@ -123,6 +149,12 @@ class FakeBot:
         self.deleted_messages.append((chat_id, message_id))
         return True
 
+    async def get_file(self, file_id: str) -> FakeFile:
+        self.file_requests.append(file_id)
+        if self.fail_get_file:
+            raise TelegramError("Bad Request: file is too big")
+        return FakeFile(self.files.get(file_id, b""))
+
 
 class FakeScheduler:
     def __init__(self) -> None:
@@ -139,11 +171,15 @@ class FakeMessage:
         chat_type: str = "private",
         reply_to_message: object | None = None,
         chat_id: int = 42,
+        voice: object | None = None,
+        caption: str | None = None,
     ) -> None:
         self.text = text
         self.chat_id = chat_id
         self.chat = SimpleNamespace(type=chat_type, id=chat_id)
         self.reply_to_message = reply_to_message
+        self.voice = voice
+        self.caption = caption
         self.text_replies: list[str] = []
         self.html_replies: list[str] = []
 
@@ -167,6 +203,25 @@ class FakeAI:
         if self.error is not None:
             raise self.error
         return self.reply_text
+
+
+class FakeSpeech:
+    def __init__(
+        self,
+        transcript: Transcript | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.transcript = transcript or Transcript(
+            text="Hello there", language="English", language_code="en-US", confidence=0.9
+        )
+        self.error = error
+        self.audio_calls: list[bytes] = []
+
+    async def transcribe(self, audio: bytes) -> Transcript:
+        self.audio_calls.append(audio)
+        if self.error is not None:
+            raise self.error
+        return self.transcript
 
 
 class FakeClock:
@@ -214,12 +269,14 @@ def make_context(
     access: AccessControl | None = None,
     args: list[str] | None = None,
     scheduler: FakeScheduler | None = None,
+    speech: object | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         bot=bot or FakeBot(),
         bot_data={
             "ai_client": ai_client,
             "access": access if access is not None else make_access(),
+            "speech": speech,
             "deletion_scheduler": (
                 scheduler if scheduler is not None else FakeScheduler()
             ),
@@ -1904,15 +1961,509 @@ class DeletionSchedulerTests(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class SpeechUtilityTests(unittest.TestCase):
+    def test_has_khmer_text(self) -> None:
+        self.assertTrue(has_khmer_text("សូមស្វាគមន៍"))
+        self.assertTrue(has_khmer_text("Hello សូម"))
+        self.assertFalse(has_khmer_text("Hello there"))
+
+    def test_parse_google_response_picks_best_alternative(self) -> None:
+        body = (
+            '{"result":[]}\n'
+            '{"result":[{"alternative":['
+            '{"transcript":"hello world","confidence":0.91},'
+            '{"transcript":"hello word","confidence":0.40}'
+            '],"final":true}],"result_index":0}\n'
+        )
+        self.assertEqual(parse_google_response(body), ("hello world", 0.91))
+
+    def test_parse_google_response_defaults_missing_confidence(self) -> None:
+        body = (
+            '{"result":[{"alternative":[{"transcript":"just text"}],'
+            '"final":true}],"result_index":0}'
+        )
+        result = parse_google_response(body)
+        assert result is not None
+        self.assertEqual(result[0], "just text")
+        self.assertEqual(result[1], 0.5)
+
+    def test_parse_google_response_handles_empty_and_invalid(self) -> None:
+        self.assertIsNone(parse_google_response(""))
+        self.assertIsNone(parse_google_response('{"result":[]}'))
+        self.assertIsNone(parse_google_response("not json"))
+        self.assertIsNone(parse_google_response('{"result":[{"alternative":[]}]}'))
+
+    def test_select_transcript_prefers_khmer_script(self) -> None:
+        result = select_transcript(
+            {
+                "km-KH": ("សូមស្វាគមន៍", 0.8),
+                "en-US": ("some english", 0.95),
+            }
+        )
+        assert result is not None
+        self.assertEqual(result.language, "Khmer")
+        self.assertEqual(result.language_code, "km-KH")
+        self.assertEqual(result.text, "សូមស្វាគមន៍")
+
+    def test_select_transcript_prefers_english_when_no_khmer_script(self) -> None:
+        result = select_transcript(
+            {
+                "km-KH": ("hello how are you", 0.97),
+                "en-US": ("hello how are you today", 0.93),
+            }
+        )
+        assert result is not None
+        self.assertEqual(result.language, "English")
+        self.assertEqual(result.language_code, "en-US")
+        self.assertEqual(result.text, "hello how are you today")
+
+    def test_select_transcript_fallbacks_and_empty(self) -> None:
+        khmer_only = select_transcript({"km-KH": ("hello", 0.8)})
+        assert khmer_only is not None
+        self.assertEqual(khmer_only.text, "hello")
+        self.assertIsNone(select_transcript({}))
+        self.assertIsNone(select_transcript({"km-KH": ("", 0.0)}))
+
+    def test_convert_to_flac_produces_flac(self) -> None:
+        import io
+        import wave
+
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(16000)
+            wav.writeframes(b"\x00\x00" * 1600)
+        flac = convert_to_flac(buffer.getvalue(), find_ffmpeg())
+        self.assertTrue(flac.startswith(b"fLaC"))
+        self.assertGreater(len(flac), 1000)
+
+    def test_convert_to_flac_rejects_empty_and_invalid_audio(self) -> None:
+        ffmpeg = find_ffmpeg()
+        with self.assertRaisesRegex(SpeechError, "Empty audio"):
+            convert_to_flac(b"", ffmpeg)
+        with self.assertRaises(SpeechError):
+            convert_to_flac(b"not audio at all", ffmpeg)
+
+
+class FakeSpeechResponse:
+    def __init__(self, status_code: int = 200, text: str = "") -> None:
+        self.status_code = status_code
+        self.text = text
+
+
+class FakeSpeechAsyncClient:
+    def __init__(
+        self,
+        responses: dict[str, FakeSpeechResponse] | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.responses = responses or {}
+        self.error = error
+        self.post_calls: list[tuple[str, dict[str, object]]] = []
+
+    async def __aenter__(self) -> "FakeSpeechAsyncClient":
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> bool:
+        return False
+
+    async def post(self, url: str, **kwargs: object) -> FakeSpeechResponse:
+        self.post_calls.append((url, kwargs))
+        if self.error is not None:
+            raise self.error
+        language = None
+        for pair in url.split("?", 1)[1].split("&"):
+            key, _, value = pair.partition("=")
+            if key == "lang":
+                language = value
+        return self.responses.get(
+            language or "", FakeSpeechResponse(status_code=500, text="")
+        )
+
+
+def google_body(transcript: str, confidence: float = 0.9) -> str:
+    return (
+        '{"result":[]}\n'
+        '{"result":[{"alternative":[{"transcript":"'
+        + transcript
+        + '","confidence":'
+        + str(confidence)
+        + '}],"final":true}],"result_index":0}\n'
+    )
+
+
+class GoogleSpeechRecognizerTests(unittest.IsolatedAsyncioTestCase):
+    def make_recognizer(self) -> GoogleSpeechRecognizer:
+        return GoogleSpeechRecognizer(api_key="test-key", ffmpeg_path="ffmpeg")
+
+    async def test_transcribe_khmer_audio(self) -> None:
+        fake = FakeSpeechAsyncClient(
+            {
+                "km-KH": FakeSpeechResponse(
+                    text=google_body("សូមស្វាគមន៍", 0.9)
+                ),
+                "en-US": FakeSpeechResponse(text=google_body("Sonia solo", 0.1)),
+            }
+        )
+        with patch.object(
+            speech, "convert_to_flac", return_value=b"flac-bytes"
+        ) as convert, patch.object(
+            speech.httpx, "AsyncClient", return_value=fake
+        ):
+            result = await self.make_recognizer().transcribe(b"ogg-bytes")
+
+        self.assertEqual(result.language, "Khmer")
+        self.assertEqual(result.text, "សូមស្វាគមន៍")
+        convert.assert_called_once_with(b"ogg-bytes", "ffmpeg")
+        self.assertEqual(len(fake.post_calls), 2)
+        for url, kwargs in fake.post_calls:
+            self.assertIn("lang=", url)
+            self.assertIn("key=test-key", url)
+            self.assertEqual(
+                kwargs["headers"], {"Content-Type": "audio/x-flac; rate=16000"}
+            )
+            self.assertEqual(kwargs["content"], b"flac-bytes")
+
+    async def test_transcribe_english_audio(self) -> None:
+        fake = FakeSpeechAsyncClient(
+            {
+                "km-KH": FakeSpeechResponse(
+                    text=google_body("hello how are you", 0.97)
+                ),
+                "en-US": FakeSpeechResponse(
+                    text=google_body("hello how are you today", 0.93)
+                ),
+            }
+        )
+        with patch.object(speech, "convert_to_flac", return_value=b"flac"), patch.object(
+            speech.httpx, "AsyncClient", return_value=fake
+        ):
+            result = await self.make_recognizer().transcribe(b"ogg")
+        self.assertEqual(result.language, "English")
+        self.assertEqual(result.text, "hello how are you today")
+
+    async def test_one_language_failure_still_returns_other(self) -> None:
+        fake = FakeSpeechAsyncClient(
+            {
+                "km-KH": FakeSpeechResponse(status_code=500, text="error"),
+                "en-US": FakeSpeechResponse(text=google_body("hello world", 0.9)),
+            }
+        )
+        with patch.object(speech, "convert_to_flac", return_value=b"flac"), patch.object(
+            speech.httpx, "AsyncClient", return_value=fake
+        ):
+            result = await self.make_recognizer().transcribe(b"ogg")
+        self.assertEqual(result.text, "hello world")
+
+    async def test_all_requests_failing_raises_speech_error(self) -> None:
+        fake = FakeSpeechAsyncClient(
+            {
+                "km-KH": FakeSpeechResponse(status_code=503, text=""),
+                "en-US": FakeSpeechResponse(status_code=503, text=""),
+            }
+        )
+        with patch.object(speech, "convert_to_flac", return_value=b"flac"), patch.object(
+            speech.httpx, "AsyncClient", return_value=fake
+        ):
+            with self.assertRaisesRegex(SpeechError, "HTTP 503"):
+                await self.make_recognizer().transcribe(b"ogg")
+
+    async def test_no_speech_recognized_raises_speech_error(self) -> None:
+        fake = FakeSpeechAsyncClient(
+            {
+                "km-KH": FakeSpeechResponse(text='{"result":[]}'),
+                "en-US": FakeSpeechResponse(text='{"result":[]}'),
+            }
+        )
+        with patch.object(speech, "convert_to_flac", return_value=b"flac"), patch.object(
+            speech.httpx, "AsyncClient", return_value=fake
+        ):
+            with self.assertRaisesRegex(SpeechError, "Could not understand"):
+                await self.make_recognizer().transcribe(b"ogg")
+
+    async def test_network_error_raises_speech_error(self) -> None:
+        fake = FakeSpeechAsyncClient(error=httpx.ConnectError("boom"))
+        with patch.object(speech, "convert_to_flac", return_value=b"flac"), patch.object(
+            speech.httpx, "AsyncClient", return_value=fake
+        ):
+            with self.assertRaisesRegex(SpeechError, "request failed"):
+                await self.make_recognizer().transcribe(b"ogg")
+
+    async def test_empty_audio_raises_without_conversion(self) -> None:
+        with patch.object(speech, "convert_to_flac") as convert:
+            with self.assertRaisesRegex(SpeechError, "Empty audio"):
+                await self.make_recognizer().transcribe(b"")
+        convert.assert_not_called()
+
+
+class VoiceHandlerTests(unittest.IsolatedAsyncioTestCase):
+    def make_voice_access(self) -> AccessControl:
+        access = make_access()
+        result = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert result.access_id is not None
+        access.redeem(result.access_id.code, user_id=200, username="alice_1")
+        access.grant_ai_username("alice_1", days=10, granted_by=ADMIN_ID)
+        return access
+
+    def make_voice_message(self, **kwargs: object) -> FakeMessage:
+        return FakeMessage(voice=SimpleNamespace(file_id="voice-1"), **kwargs)
+
+    def make_voice_bot(self, bot: FakeBot) -> FakeBot:
+        bot.files["voice-1"] = b"ogg-audio"
+        return bot
+
+    async def test_private_voice_gets_transcript_and_ai_reply(self) -> None:
+        access = self.make_voice_access()
+        bot = self.make_voice_bot(FakeBot())
+        transcript = Transcript(
+            text="សូមស្វាគមន៍", language="Khmer", language_code="km-KH", confidence=0.9
+        )
+        speech_service = FakeSpeech(transcript)
+        ai_client = FakeAI(reply_text="សូមស្វាគមន៍ដែរ")
+        message = self.make_voice_message()
+        await voice_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(
+                ai_client=ai_client,
+                bot=bot,
+                access=access,
+                speech=speech_service,
+            ),
+        )
+        self.assertEqual(bot.file_requests, ["voice-1"])
+        self.assertEqual(speech_service.audio_calls, [b"ogg-audio"])
+        self.assertEqual(
+            message.text_replies,
+            [
+                VOICE_HEARD_TEXT.format(language="Khmer", text="សូមស្វាគមន៍"),
+                "សូមស្វាគមន៍ដែរ",
+            ],
+        )
+        self.assertEqual(ai_client.prompts, ["សូមស្វាគមន៍"])
+        self.assertIn((42, "typing"), bot.chat_actions)
+
+    async def test_english_voice_transcript_is_sent_to_ai(self) -> None:
+        access = self.make_voice_access()
+        bot = self.make_voice_bot(FakeBot())
+        transcript = Transcript(
+            text="Hello how are you today",
+            language="English",
+            language_code="en-US",
+            confidence=0.9,
+        )
+        ai_client = FakeAI(reply_text="I am fine")
+        message = self.make_voice_message()
+        await voice_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(
+                ai_client=ai_client,
+                bot=bot,
+                access=access,
+                speech=FakeSpeech(transcript),
+            ),
+        )
+        self.assertEqual(
+            message.text_replies[0],
+            VOICE_HEARD_TEXT.format(
+                language="English", text="Hello how are you today"
+            ),
+        )
+        self.assertEqual(ai_client.prompts, ["Hello how are you today"])
+
+    async def test_unauthorized_private_voice_asks_for_access(self) -> None:
+        bot = self.make_voice_bot(FakeBot())
+        message = self.make_voice_message()
+        await voice_chat(
+            make_update(message, user_id=300, username="bob_1"),
+            make_context(bot=bot, speech=FakeSpeech()),
+        )
+        self.assertEqual(message.html_replies, [ACCESS_REQUIRED_TEXT])
+        self.assertEqual(bot.file_requests, [])
+
+    async def test_allowed_user_without_ai_cannot_use_voice(self) -> None:
+        access = make_access()
+        result = access.allow_username("alice_1", created_by=ADMIN_ID)
+        assert result.access_id is not None
+        access.redeem(result.access_id.code, user_id=200, username="alice_1")
+        bot = self.make_voice_bot(FakeBot())
+        message = self.make_voice_message()
+        await voice_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(bot=bot, access=access, speech=FakeSpeech()),
+        )
+        self.assertEqual(message.text_replies, [AI_NOT_ENABLED_TEXT])
+        self.assertEqual(bot.file_requests, [])
+
+    async def test_voice_not_configured(self) -> None:
+        access = self.make_voice_access()
+        message = self.make_voice_message()
+        await voice_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(ai_client=FakeAI(), access=access, speech=None),
+        )
+        self.assertEqual(message.text_replies, [VOICE_NOT_CONFIGURED_TEXT])
+
+    async def test_voice_ai_client_missing(self) -> None:
+        access = self.make_voice_access()
+        message = self.make_voice_message()
+        await voice_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(ai_client=None, access=access, speech=FakeSpeech()),
+        )
+        self.assertEqual(message.text_replies, [AI_NOT_CONFIGURED_TEXT])
+
+    async def test_group_voice_without_mention_is_ignored(self) -> None:
+        access = self.make_voice_access()
+        bot = self.make_voice_bot(FakeBot())
+        message = self.make_voice_message(chat_type="group")
+        await voice_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(
+                ai_client=FakeAI(), bot=bot, access=access, speech=FakeSpeech()
+            ),
+        )
+        self.assertEqual(message.text_replies, [])
+        self.assertEqual(bot.file_requests, [])
+
+    async def test_group_voice_reply_to_bot_is_processed(self) -> None:
+        access = self.make_voice_access()
+        bot = self.make_voice_bot(FakeBot())
+        reply = SimpleNamespace(from_user=SimpleNamespace(id=999))
+        message = self.make_voice_message(
+            chat_type="group", reply_to_message=reply
+        )
+        ai_client = FakeAI(reply_text="Answer")
+        await voice_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(
+                ai_client=ai_client,
+                bot=bot,
+                access=access,
+                speech=FakeSpeech(),
+            ),
+        )
+        self.assertEqual(ai_client.prompts, ["Hello there"])
+        self.assertEqual(message.text_replies[-1], "Answer")
+
+    async def test_group_voice_caption_mention_is_processed(self) -> None:
+        access = self.make_voice_access()
+        bot = self.make_voice_bot(FakeBot())
+        message = self.make_voice_message(
+            chat_type="group", caption="@store2234_bot please listen"
+        )
+        ai_client = FakeAI(reply_text="Answer")
+        await voice_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(
+                ai_client=ai_client,
+                bot=bot,
+                access=access,
+                speech=FakeSpeech(),
+            ),
+        )
+        self.assertEqual(ai_client.prompts, ["Hello there"])
+
+    async def test_transcription_error_replies_friendly_message(self) -> None:
+        access = self.make_voice_access()
+        bot = self.make_voice_bot(FakeBot())
+        ai_client = FakeAI()
+        message = self.make_voice_message()
+        await voice_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(
+                ai_client=ai_client,
+                bot=bot,
+                access=access,
+                speech=FakeSpeech(error=SpeechError("nope")),
+            ),
+        )
+        self.assertEqual(message.text_replies, [VOICE_ERROR_TEXT])
+        self.assertEqual(ai_client.prompts, [])
+
+    async def test_download_error_replies_friendly_message(self) -> None:
+        access = self.make_voice_access()
+        bot = self.make_voice_bot(FakeBot())
+        bot.fail_get_file = True
+        message = self.make_voice_message()
+        await voice_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(
+                ai_client=FakeAI(),
+                bot=bot,
+                access=access,
+                speech=FakeSpeech(),
+            ),
+        )
+        self.assertEqual(message.text_replies, [VOICE_ERROR_TEXT])
+
+    async def test_ai_error_after_transcript(self) -> None:
+        access = self.make_voice_access()
+        bot = self.make_voice_bot(FakeBot())
+        message = self.make_voice_message()
+        await voice_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(
+                ai_client=FakeAI(error=AIError("boom")),
+                bot=bot,
+                access=access,
+                speech=FakeSpeech(),
+            ),
+        )
+        self.assertEqual(
+            message.text_replies,
+            [
+                VOICE_HEARD_TEXT.format(language="English", text="Hello there"),
+                AI_ERROR_TEXT,
+            ],
+        )
+
+    async def test_admin_can_use_voice_without_ai_grant(self) -> None:
+        bot = self.make_voice_bot(FakeBot())
+        ai_client = FakeAI(reply_text="Admin answer")
+        message = self.make_voice_message()
+        await voice_chat(
+            make_update(message),
+            make_context(
+                ai_client=ai_client,
+                bot=bot,
+                access=make_access(),
+                speech=FakeSpeech(),
+            ),
+        )
+        self.assertEqual(message.text_replies[-1], "Admin answer")
+
+    async def test_invalid_audio_in_real_speech_returns_error(self) -> None:
+        access = self.make_voice_access()
+        bot = self.make_voice_bot(FakeBot())
+        bot.files["voice-1"] = b"not audio"
+        message = self.make_voice_message()
+        recognizer = GoogleSpeechRecognizer(api_key="test", ffmpeg_path=find_ffmpeg())
+        await voice_chat(
+            make_update(message, user_id=200, username="alice_1"),
+            make_context(
+                ai_client=FakeAI(),
+                bot=bot,
+                access=access,
+                speech=recognizer,
+            ),
+        )
+        self.assertEqual(message.text_replies, [VOICE_ERROR_TEXT])
+
+
 class ApplicationTests(unittest.TestCase):
     def test_build_application_registers_handlers_and_services(self) -> None:
         ai_client = FakeAI()
         access = make_access()
-        application = build_application("123456:TEST", ai_client, access)
-        self.assertEqual(len(application.handlers[0]), 12)
+        speech_recognizer = FakeSpeech()
+        application = build_application(
+            "123456:TEST", ai_client, access, speech_recognizer
+        )
+        self.assertEqual(len(application.handlers[0]), 13)
         self.assertEqual(len(application.handlers[-1]), 1)
         self.assertIs(application.bot_data["ai_client"], ai_client)
         self.assertIs(application.bot_data["access"], access)
+        self.assertIs(application.bot_data["speech"], speech_recognizer)
         self.assertIsInstance(
             application.bot_data["deletion_scheduler"], DeletionScheduler
         )

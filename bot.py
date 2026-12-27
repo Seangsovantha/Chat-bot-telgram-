@@ -33,6 +33,7 @@ from access import (
     normalize_username,
 )
 from ai import AIConfig, AIError, DeepSeekClient
+from speech import GoogleSpeechRecognizer, SpeechError, Transcript
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,8 @@ MESSAGE_CHUNK_SIZE = 4000
 WELCOME_TEXT = (
     "Hello, {name}! 👋\n\n"
     "I'm an AI assistant bot. Use /help to see all commands.\n"
-    "When AI is enabled for your account, send me any message and I'll reply.\n"
+    "When AI is enabled for your account, send me any text or voice message "
+    "(Khmer or English) and I'll reply.\n"
     "In groups, mention me (@{username}) or reply to one of my messages."
 )
 HELP_TEXT = (
@@ -53,8 +55,9 @@ HELP_TEXT = (
     "/ping - Check whether the bot is alive\n"
     "/echo &lt;text&gt; - Repeat the text you send\n"
     "/id - Show your Telegram user ID\n\n"
-    "Send me any text message to chat with AI once the admin enables AI "
-    "for your account. In groups, mention me (@{username}) or reply to my message."
+    "Once the admin enables AI for your account, send me any text or voice "
+    "message (Khmer or English) and I'll reply. "
+    "In groups, mention me (@{username}) or reply to my message."
 )
 ADMIN_HELP_TEXT = (
     "\n\n<b>Admin only</b>\n"
@@ -74,6 +77,14 @@ AI_ERROR_TEXT = (
     "Sorry, I couldn't get an answer from the AI service right now. "
     "Please try again in a moment."
 )
+VOICE_NOT_CONFIGURED_TEXT = (
+    "Voice messages are not available right now. Please send text instead."
+)
+VOICE_ERROR_TEXT = (
+    "Sorry, I couldn't understand the voice message. "
+    "Please try again or send text instead."
+)
+VOICE_HEARD_TEXT = "🎤 Heard ({language}): {text}"
 AI_NOT_ENABLED_TEXT = (
     "🔒 AI is not enabled for your account.\n"
     "Ask the admin to enable AI for your username."
@@ -208,6 +219,16 @@ def build_ai_client() -> DeepSeekClient | None:
         return None
     logger.info("AI replies enabled with model %s.", config.model)
     return DeepSeekClient(config)
+
+
+def build_speech_recognizer() -> GoogleSpeechRecognizer | None:
+    try:
+        recognizer = GoogleSpeechRecognizer()
+    except SpeechError as exc:
+        logger.warning("Voice recognition disabled: %s", exc)
+        return None
+    logger.info("Voice recognition enabled for Khmer and English.")
+    return recognizer
 
 
 def get_access(context: ContextTypes.DEFAULT_TYPE) -> AccessControl:
@@ -804,6 +825,80 @@ async def ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await send_long_text(message, context, answer)
 
 
+async def voice_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    user = update.effective_user
+    if message is None or message.voice is None or user is None:
+        return
+
+    access = get_access(context)
+    is_private = message.chat.type == "private"
+    if not access.has_access(user.id, user.username):
+        if is_private:
+            await message.reply_html(ACCESS_REQUIRED_TEXT)
+        return
+
+    username = bot_username(context)
+    if not is_private:
+        bot_id = getattr(context.bot, "id", None)
+        caption = message.caption or ""
+        if not has_bot_mention(caption, username) and not is_reply_to_bot(
+            message, bot_id
+        ):
+            return
+
+    if not access.has_ai_access(user.id, user.username):
+        await message.reply_text(AI_NOT_ENABLED_TEXT)
+        return
+
+    speech = context.bot_data.get("speech")
+    if speech is None:
+        await message.reply_text(VOICE_NOT_CONFIGURED_TEXT)
+        return
+
+    ai_client = context.bot_data.get("ai_client")
+    if ai_client is None:
+        await message.reply_text(AI_NOT_CONFIGURED_TEXT)
+        return
+
+    try:
+        await context.bot.send_chat_action(
+            chat_id=message.chat_id, action=ChatAction.TYPING
+        )
+    except TelegramError:
+        logger.debug("Could not send typing action", exc_info=True)
+
+    try:
+        voice_file = await context.bot.get_file(message.voice.file_id)
+        audio = bytes(await voice_file.download_as_bytearray())
+    except TelegramError as exc:
+        logger.error("Could not download voice message: %s", exc)
+        await message.reply_text(VOICE_ERROR_TEXT)
+        return
+
+    try:
+        transcript: Transcript = await speech.transcribe(audio)
+    except SpeechError as exc:
+        logger.error("Voice transcription failed: %s", exc)
+        await message.reply_text(VOICE_ERROR_TEXT)
+        return
+
+    await message.reply_text(
+        VOICE_HEARD_TEXT.format(
+            language=transcript.language, text=transcript.text
+        )
+    )
+
+    try:
+        answer = await ai_client.reply(transcript.text)
+    except AIError as exc:
+        logger.error("AI reply failed: %s", exc)
+        await message.reply_text(AI_ERROR_TEXT)
+        return
+
+    await send_long_text(message, context, answer)
+
+
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.message
     if message is None:
@@ -825,6 +920,7 @@ def build_application(
     token: str,
     ai_client: DeepSeekClient | None = None,
     access_control: AccessControl | None = None,
+    speech_recognizer: GoogleSpeechRecognizer | None = None,
 ) -> Application:
     application = (
         Application.builder()
@@ -845,6 +941,11 @@ def build_application(
     access = access_control or AccessControl()
     application.bot_data["ai_client"] = ai_client
     application.bot_data["access"] = access
+    application.bot_data["speech"] = (
+        speech_recognizer
+        if speech_recognizer is not None
+        else build_speech_recognizer()
+    )
     application.bot_data["deletion_scheduler"] = DeletionScheduler(
         application.bot, access
     )
@@ -862,6 +963,7 @@ def build_application(
     application.add_handler(CommandHandler("noai", noai_command))
     application.add_handler(CommandHandler("users", list_users_command))
     application.add_handler(CommandHandler("revoke", revoke_command))
+    application.add_handler(MessageHandler(filters.VOICE, voice_chat))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ai_chat))
     application.add_handler(MessageHandler(filters.COMMAND, unknown_command))
     application.add_error_handler(error_handler)

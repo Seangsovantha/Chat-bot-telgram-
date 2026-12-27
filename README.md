@@ -22,8 +22,10 @@ allowed by the admin can use it.
 | Plain text in a private chat | AI reply from DeepSeek (allowed users with AI enabled) |
 | Access ID in a private chat (not allowed yet) | Grants access if the ID is valid for the user's username |
 | Plain text in a private chat (allowed, AI not enabled) | Tells the user AI is not enabled for their account |
+| Voice message in a private chat | Transcribes Khmer or English speech (shows `🎤 Heard (...)`) and replies with AI (allowed users with AI enabled) |
 | `@botname <text>` in a group | AI reply from DeepSeek (allowed users with AI enabled) |
 | Reply to one of the bot's messages in a group | AI reply from DeepSeek (allowed users with AI enabled) |
+| Voice message replying to the bot, or with a caption mentioning `@botname` | Transcribes Khmer or English speech and replies with AI (allowed users with AI enabled) |
 | Other group messages / unauthorized group users | Ignored |
 | Unknown `/command` in a private chat | Hint to use `/help` |
 
@@ -149,6 +151,25 @@ The admin can manage access in a private chat with the bot:
 - `/ai @username <days>` enables AI replies for an allowed user.
 - `/noai @username` disables AI replies for a user.
 
+### Voice messages (Khmer and English)
+
+Users with access and AI enabled can send Telegram voice messages in Khmer or
+English. The bot:
+
+1. Downloads the voice message (OGG/Opus) from Telegram.
+2. Converts it to FLAC using the bundled ffmpeg from `imageio-ffmpeg` (no system
+   ffmpeg install is needed).
+3. Sends it to Google's free speech recognition endpoint for both `km-KH`
+   (Khmer) and `en-US` (English) and picks the right one automatically — if the
+   Khmer attempt returns Khmer script, that transcript is used, otherwise the
+   English transcript is used.
+4. Replies with `🎤 Heard (Khmer): ...` or `🎤 Heard (English): ...` and then
+   sends the transcript to DeepSeek for the AI reply.
+
+Voice messages require internet access. If the audio cannot be understood or
+the speech service is unavailable, the bot replies with a friendly error.
+`GOOGLE_SPEECH_API_KEY` and `FFMPEG_BINARY` are optional overrides.
+
 Send any message in a private chat to get an AI reply. In a group, add the bot
 and mention it (`@your_bot_name`) or reply to one of its messages. Press
 `Ctrl+C` in the terminal to stop the bot.
@@ -164,6 +185,7 @@ python -m unittest discover -v
 - `bot.py` - bot code, commands, access checks, message deletion and AI handling
 - `access.py` - admin, known users, allowed users and one-time access ID storage
 - `ai.py` - DeepSeek API client
+- `speech.py` - Khmer/English voice transcription (ffmpeg + Google Speech)
 - `test_bot.py` - unit tests for handlers, access control, mentions and AI client
 - `requirements.txt` - dependencies
 - `.env.example` - template for your local `.env` file
